@@ -11,6 +11,6 @@ pkgbase = rustychains
 	depends = glibc
 	options = !lto
 	source = rustychains-0.4.2.tar.gz::https://github.com/AhooraZen/rustychains/archive/refs/tags/v0.4.2.tar.gz
-	sha256sums = 786ba6f4da6731add87755de9c3aca218f4325957ec8bf11b6c8e0a94d8d4c77
+	sha256sums = c2607f7b0e16fa43a5b9464bc2c0519305d0e388c6e9be21292328b5e5475b1c
 
 pkgname = rustychains
