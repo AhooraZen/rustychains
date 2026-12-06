@@ -89,7 +89,6 @@ jobs:
           VERSION="${{ steps.meta.outputs.version }}"
           DEB="dist/rustychains_${VERSION}_amd64.deb"
           dpkg-deb --info "$DEB"
-          dpkg-deb --info "$DEB" conffiles
           dpkg-deb --contents "$DEB"
 
           TEST_DIR="$(mktemp -d)"
@@ -98,7 +97,7 @@ jobs:
 
           "$TEST_DIR/usr/bin/rustychains" --version
           "$TEST_DIR/usr/bin/rustychains" --doctor --json
-          "$TEST_DIR/usr/bin/rustychains" -f "$TEST_DIR/etc/rustychains.toml" --check-config
+          "$TEST_DIR/usr/bin/rustychains" -f "$TEST_DIR/usr/share/doc/rustychains/examples/rustychains.toml" --check-config
 
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v4

@@ -9,10 +9,9 @@ url='https://github.com/AhooraZen/rustychains'
 license=('BSD-3-Clause')
 depends=('gcc-libs' 'glibc')
 makedepends=('cargo')
-backup=('etc/rustychains.toml')
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('7fb3c231dc9d348f58700562db7625177dce747428f1e9ff96716fd9bd45507b')
+sha256sums=('786ba6f4da6731add87755de9c3aca218f4325957ec8bf11b6c8e0a94d8d4c77')
 
 prepare() {
   cd "$pkgname-$pkgver"
@@ -61,7 +60,7 @@ package() {
   _host="$(rustc -vV | sed -n 's/host: //p')"
 
   install -Dm755 "target/$_host/release/rustychains" "$pkgdir/usr/bin/rustychains"
-  install -Dm644 examples/rustychains.toml "$pkgdir/etc/rustychains.toml"
+  install -Dm644 examples/rustychains.toml "$pkgdir/usr/share/doc/$pkgname/examples/rustychains.toml"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

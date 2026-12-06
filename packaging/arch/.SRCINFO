@@ -10,8 +10,7 @@ pkgbase = rustychains
 	depends = gcc-libs
 	depends = glibc
 	options = !lto
-	backup = etc/rustychains.toml
 	source = rustychains-0.4.1.tar.gz::https://github.com/AhooraZen/rustychains/archive/refs/tags/v0.4.1.tar.gz
-	sha256sums = 7fb3c231dc9d348f58700562db7625177dce747428f1e9ff96716fd9bd45507b
+	sha256sums = 786ba6f4da6731add87755de9c3aca218f4325957ec8bf11b6c8e0a94d8d4c77
 
 pkgname = rustychains

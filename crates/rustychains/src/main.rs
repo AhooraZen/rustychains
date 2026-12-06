@@ -374,7 +374,7 @@ fn default_log_level(quiet: bool, verbose: u8) -> &'static str {
         "error"
     } else {
         match verbose {
-            0 => "warn",
+            0 => "error",
             1 => "info",
             2 => "debug",
             _ => "trace",
