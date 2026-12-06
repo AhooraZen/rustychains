@@ -72,23 +72,16 @@ PKG_ROOT="$WORK_DIR/rustychains_${VERSION}_${ARCH}"
 install -d -m 0755 \
   "$PKG_ROOT/DEBIAN" \
   "$PKG_ROOT/usr/bin" \
-  "$PKG_ROOT/etc" \
-  "$PKG_ROOT/usr/share/doc/rustychains"
+  "$PKG_ROOT/usr/share/doc/rustychains/examples"
 
-# Install payload files
+# Install payload files (keep example config out of /etc so existing /etc/proxychains.conf is never shadowed)
 install -m 0755 "$BINARY" "$PKG_ROOT/usr/bin/rustychains"
-install -m 0644 "$CONFIG_SRC" "$PKG_ROOT/etc/rustychains.toml"
+install -m 0644 "$CONFIG_SRC" "$PKG_ROOT/usr/share/doc/rustychains/examples/rustychains.toml"
 install -m 0644 "$README_SRC" "$PKG_ROOT/usr/share/doc/rustychains/README.md"
 install -m 0644 "$LICENSE_SRC" "$PKG_ROOT/usr/share/doc/rustychains/copyright"
 
 # Compute accurate Installed-Size (KiB, excluding DEBIAN metadata)
 INSTALLED_SIZE="$(du -sk --exclude=DEBIAN "$PKG_ROOT" | awk '{print $1}')"
-
-# Declare conffiles so dpkg preserves user edits to /etc/rustychains.toml on upgrade
-cat > "$PKG_ROOT/DEBIAN/conffiles" <<'EOF'
-/etc/rustychains.toml
-EOF
-chmod 0644 "$PKG_ROOT/DEBIAN/conffiles"
 
 # Write Debian control metadata
 cat > "$PKG_ROOT/DEBIAN/control" <<EOF
