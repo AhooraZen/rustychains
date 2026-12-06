@@ -2,6 +2,14 @@
 
 All notable changes to `rustychains` are documented here.
 
+## [0.4.1] - 2026-12-06
+
+### Packaging & Compatibility
+- Added `install.sh` with `makepkg`-style output, `SHA256SUMS` verification, `/dev/tty` open probing for headless/container shells, and `0755`/`0644` temp permissions for Debian/Ubuntu `_apt`.
+- Switched Linux release builds to `ubuntu-22.04` (glibc 2.35+) so `amd64` and `arm64` binaries and `.deb` packages run cleanly on Debian 12 and Ubuntu 22.04+.
+- Added prebuilt `rustychains-aarch64-linux-android` Termux release binary installed directly to `$PREFIX/bin/rustychains`.
+- Added reproducible Debian `.deb` packaging (`packaging/deb/build-deb.sh`), Arch `.pkg.tar.zst` release CI (`makepkg`), and AUR-ready `packaging/arch/PKGBUILD` + `.SRCINFO`.
+
 ## [0.4.0] - 2026-12-06
 
 ### Security & Leak Prevention
