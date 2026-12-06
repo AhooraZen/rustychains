@@ -243,15 +243,16 @@ jobs:
 
       - name: Install build dependencies and create builder user
         run: |
-          pacman -Syu --noconfirm --needed rust git zstd
+          pacman -Syu --noconfirm --needed rust zstd
           id -u builder >/dev/null 2>&1 || useradd -m -s /bin/bash builder
 
-      - name: Cache Cargo registry and git index
+      - name: Cache Cargo registry, git index, and target artifacts
         uses: actions/cache@v4
         with:
           path: |
             /home/builder/.cargo/registry
             /home/builder/.cargo/git
+            /home/builder/cargo-target
           key: arch-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             arch-cargo-
@@ -260,8 +261,9 @@ jobs:
         run: |
           PKGVER="$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD | head -n 1)"
           BUILD_DIR="/home/builder/pkgbuild"
+          TARGET_DIR="/home/builder/cargo-target"
           rm -rf "$BUILD_DIR"
-          mkdir -p "$BUILD_DIR" /home/builder/.cargo
+          mkdir -p "$BUILD_DIR" /home/builder/.cargo "$TARGET_DIR"
 
           cp packaging/arch/PKGBUILD "$BUILD_DIR/PKGBUILD"
 
@@ -277,8 +279,8 @@ jobs:
             -e "s|^sha256sums=.*|sha256sums=('SKIP')|" \
             "$BUILD_DIR/PKGBUILD"
 
-          chown -R builder:builder "$BUILD_DIR" /home/builder/.cargo
-          su - builder -c "cd '$BUILD_DIR' && makepkg -f --noconfirm"
+          chown -R builder:builder "$BUILD_DIR" /home/builder/.cargo "$TARGET_DIR"
+          su - builder -c "cd '$BUILD_DIR' && CARGO_TARGET_DIR='$TARGET_DIR' makepkg -f --noconfirm"
 
           mkdir -p dist
           shopt -s nullglob

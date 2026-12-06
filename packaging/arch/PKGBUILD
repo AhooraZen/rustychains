@@ -30,12 +30,12 @@ build() {
   unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER
   unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER
   export RUSTUP_TOOLCHAIN=stable
-  export CARGO_TARGET_DIR=target
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
   local _host
   _host="$(rustc -vV | sed -n 's/host: //p')"
 
   cargo build --frozen --release --target "$_host" -p rustychains-preload
-  export RUSTYCHAINS_PRELOAD_SO="$PWD/target/$_host/release/librustychains_preload.so"
+  export RUSTYCHAINS_PRELOAD_SO="$CARGO_TARGET_DIR/$_host/release/librustychains_preload.so"
   cargo build --frozen --release --target "$_host" -p rustychains
 }
 
@@ -46,20 +46,21 @@ check() {
   unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER
   unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER
   export RUSTUP_TOOLCHAIN=stable
-  export CARGO_TARGET_DIR=target
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
   local _host
   _host="$(rustc -vV | sed -n 's/host: //p')"
 
-  export RUSTYCHAINS_PRELOAD_SO="$PWD/target/$_host/release/librustychains_preload.so"
+  export RUSTYCHAINS_PRELOAD_SO="$CARGO_TARGET_DIR/$_host/release/librustychains_preload.so"
   cargo test --frozen --workspace --lib
 }
 
 package() {
   cd "$pkgname-$pkgver"
-  local _host
+  local _host _target
   _host="$(rustc -vV | sed -n 's/host: //p')"
+  _target="${CARGO_TARGET_DIR:-$PWD/target}"
 
-  install -Dm755 "target/$_host/release/rustychains" "$pkgdir/usr/bin/rustychains"
+  install -Dm755 "$_target/$_host/release/rustychains" "$pkgdir/usr/bin/rustychains"
   install -Dm644 examples/rustychains.toml "$pkgdir/usr/share/doc/$pkgname/examples/rustychains.toml"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
