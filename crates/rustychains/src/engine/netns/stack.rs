@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tracing::{debug, trace, warn};
 
 const TCP_BUF_SIZE: usize = 262_144; // 256 KiB per direction for high throughput
@@ -31,6 +31,12 @@ pub const PENDING_FROM_PROXY_HIGH_WATER: usize = 262_144; // 256 KiB per flow
 const CHANNEL_DEPTH: usize = 64;
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const SYN_REAP_TIMEOUT: Duration = Duration::from_secs(15);
+const TCP_IDLE_TIMEOUT_SECS: u64 = 120;
+const TCP_KEEP_ALIVE_SECS: u64 = 30;
+const MAX_TCP_FLOWS: usize = 4096;
+const MAX_UDP_SESSIONS: usize = 1024;
+const MAX_INFLIGHT_DNS_TASKS: usize = 256;
+const MAX_TX_QUEUE_PACKETS: usize = 1024;
 const MAX_POOL_BUFFERS: usize = 256;
 
 /// Per-flow bounded backpressure controller between proxy reader tasks and `smoltcp`.
@@ -294,12 +300,14 @@ pub async fn run_tun_stack(
 
     let (proxy_tx, mut proxy_rx) = mpsc::channel::<ProxyToStack>(2048);
     let (raw_tun_tx, mut raw_tun_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let dns_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_TASKS));
+    let upload_notify = Arc::new(Notify::new());
 
     let mut read_buf = vec![0u8; mtu + 128];
     let mut reap_interval = tokio::time::interval(Duration::from_secs(2));
     let mut tun_write_blocked = false;
 
-    loop {
+    'tun_loop: loop {
         // 1. Poll smoltcp and pump active TCP flows.
         let now = smol_now(start_instant);
         iface.poll(now, &mut device, &mut sockets);
@@ -323,30 +331,40 @@ pub async fn run_tun_stack(
         } else {
             poll_wait
         };
+        let tx_backpressured = tun_write_blocked || device.tx_queue.len() >= MAX_TX_QUEUE_PACKETS;
 
         tokio::select! {
             biased;
 
             _ = &mut shutdown_rx => {
                 debug!("netns stack shutting down cleanly");
-                break;
+                break 'tun_loop;
             }
 
             guard_res = async_tun.writable(), if !device.tx_queue.is_empty() => {
-                if let Ok(mut guard) = guard_res {
-                    if flush_tx_queue(async_tun.get_ref().as_raw_fd(), &mut device) {
-                        guard.clear_ready();
-                        tun_write_blocked = true;
-                    } else {
-                        tun_write_blocked = false;
+                match guard_res {
+                    Ok(mut guard) => {
+                        if flush_tx_queue(async_tun.get_ref().as_raw_fd(), &mut device) {
+                            guard.clear_ready();
+                            tun_write_blocked = true;
+                        } else {
+                            tun_write_blocked = false;
+                        }
+                    }
+                    Err(e) => {
+                        warn!("TUN writable error: {e}");
+                        break 'tun_loop;
                     }
                 }
             }
 
-            Some(pkt) = raw_tun_rx.recv(), if !tun_write_blocked => {
+            Some(pkt) = raw_tun_rx.recv(), if !tx_backpressured => {
                 device.tx_queue.push_back(pkt);
-                while let Ok(more) = raw_tun_rx.try_recv() {
-                    device.tx_queue.push_back(more);
+                while device.tx_queue.len() < MAX_TX_QUEUE_PACKETS {
+                    match raw_tun_rx.try_recv() {
+                        Ok(more) => device.tx_queue.push_back(more),
+                        Err(_) => break,
+                    }
                 }
             }
 
@@ -360,40 +378,53 @@ pub async fn run_tun_stack(
                 }
             }
 
-            guard_res = async_tun.readable() => {
-                if let Ok(mut guard) = guard_res {
-                    for _ in 0..128 {
-                        let n = read_tun_nonblocking(async_tun.get_ref().as_raw_fd(), &mut read_buf);
-                        match n {
-                            Ok(0) => break,
-                            Ok(len) => {
-                                let pkt = &read_buf[..len];
-                                handle_inbound_packet(
-                                    pkt,
-                                    &mut iface,
-                                    start_instant,
-                                    &mut device,
-                                    &mut sockets,
-                                    &mut flows,
-                                    &mut active_tuples,
-                                    &mut udp_sessions,
-                                    &mut next_flow_id,
-                                    &proxy_tx,
-                                    &raw_tun_tx,
-                                    &chain,
-                                    &fake_ips,
-                                );
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                guard.clear_ready();
-                                break;
-                            }
-                            Err(e) => {
-                                warn!("TUN read error: {e}");
-                                guard.clear_ready();
-                                break;
+            _ = upload_notify.notified() => {}
+
+            guard_res = async_tun.readable(), if !tx_backpressured => {
+                match guard_res {
+                    Ok(mut guard) => {
+                        for _ in 0..128 {
+                            let n = read_tun_nonblocking(async_tun.get_ref().as_raw_fd(), &mut read_buf);
+                            match n {
+                                Ok(0) => {
+                                    debug!("TUN fd EOF, shutting down stack");
+                                    break 'tun_loop;
+                                }
+                                Ok(len) => {
+                                    let pkt = &read_buf[..len];
+                                    handle_inbound_packet(
+                                        pkt,
+                                        &mut iface,
+                                        start_instant,
+                                        &mut device,
+                                        &mut sockets,
+                                        &mut flows,
+                                        &mut active_tuples,
+                                        &mut udp_sessions,
+                                        &mut next_flow_id,
+                                        &proxy_tx,
+                                        &raw_tun_tx,
+                                        &dns_sem,
+                                        &upload_notify,
+                                        &chain,
+                                        &fake_ips,
+                                    );
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    guard.clear_ready();
+                                    break;
+                                }
+                                Err(e) => {
+                                    warn!("TUN read error: {e}");
+                                    guard.clear_ready();
+                                    break;
+                                }
                             }
                         }
+                    }
+                    Err(e) => {
+                        warn!("TUN readable error: {e}");
+                        break 'tun_loop;
                     }
                 }
             }
@@ -442,17 +473,24 @@ fn handle_inbound_packet(
     next_flow_id: &mut u64,
     proxy_tx: &mpsc::Sender<ProxyToStack>,
     raw_tun_tx: &mpsc::Sender<Vec<u8>>,
+    dns_sem: &Arc<Semaphore>,
+    upload_notify: &Arc<Notify>,
     chain: &Arc<ProxyChain>,
     fake_ips: &Arc<FakeIpTable>,
 ) {
     match parse_ip_packet(pkt) {
         ParsedPacket::Udp { src, dst, payload } => {
             if dst.port() == 53 {
+                let Ok(permit) = Arc::clone(dns_sem).try_acquire_owned() else {
+                    trace!("dropping DNS query from {src}: in-flight DNS task cap reached");
+                    return;
+                };
                 let query = payload.to_vec();
                 let chain = Arc::clone(chain);
                 let fake_ips = Arc::clone(fake_ips);
                 let raw_tx = raw_tun_tx.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Ok(resp) = dns::handle_dns_query(&query, &chain, &fake_ips).await
                         && let Some(reply_pkt) = build_udp_packet(dst, src, &resp)
                     {
@@ -482,6 +520,13 @@ fn handle_inbound_packet(
                     }
                 }
             }
+            if udp_sessions.len() >= MAX_UDP_SESSIONS {
+                udp_sessions.retain(|_, tx| !tx.is_closed());
+                if udp_sessions.len() >= MAX_UDP_SESSIONS {
+                    trace!("dropping UDP packet from {src} -> {dst}: session cap reached");
+                    return;
+                }
+            }
             let (tx, rx) = mpsc::channel::<Vec<u8>>(64);
             let _ = tx.try_send(payload_vec);
             udp_sessions.insert(key, tx);
@@ -507,6 +552,10 @@ fn handle_inbound_packet(
 
             let mut admitted_syn = false;
             if is_syn_only && !active_tuples.contains_key(&(src, dst)) {
+                if flows.len() >= MAX_TCP_FLOWS {
+                    warn!("max TCP flows ({MAX_TCP_FLOWS}) reached; dropping SYN for {dst}");
+                    return;
+                }
                 // Drain any previously queued RX packets before opening a new Listen socket
                 // so earlier packets cannot be matched against the new listener slot.
                 if !device.rx_queue.is_empty() {
@@ -519,6 +568,12 @@ fn handle_inbound_packet(
                 );
                 sock.set_nagle_enabled(false);
                 sock.set_ack_delay(None);
+                sock.set_timeout(Some(smoltcp::time::Duration::from_secs(
+                    TCP_IDLE_TIMEOUT_SECS,
+                )));
+                sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(
+                    TCP_KEEP_ALIVE_SECS,
+                )));
 
                 let listen_ep = IpListenEndpoint {
                     addr: Some(to_smol_ip(dst.ip())),
@@ -553,6 +608,7 @@ fn handle_inbound_packet(
 
                 chain.stats().inc_tcp();
                 let proxy_tx = proxy_tx.clone();
+                let upload_notify = Arc::clone(upload_notify);
                 let chain = Arc::clone(chain);
                 let fake_ips = Arc::clone(fake_ips);
                 tokio::spawn(async move {
@@ -575,6 +631,7 @@ fn handle_inbound_packet(
                             to_proxy_rx,
                             proxy_tx,
                             backpressure,
+                            upload_notify,
                             chain,
                             fake_ips,
                         )
@@ -638,17 +695,16 @@ fn pump_tcp_flows(
         let sock = sockets.get_mut::<tcp::Socket<'_>>(handle);
 
         // 1. Client -> Proxy
-        if sock.can_recv()
-            && let Some(tx) = &flow.to_proxy
-        {
+        if sock.can_recv() && flow.to_proxy.is_some() {
             while sock.can_recv() {
+                let tx_capacity = flow.to_proxy.as_ref().map_or(0, mpsc::Sender::capacity);
                 let mut chunk = None;
                 let _ = sock.recv(|data| {
                     if data.is_empty() {
                         (0, ())
                     } else {
                         let take = data.len().min(32_768);
-                        if tx.capacity() > 0 {
+                        if tx_capacity > 0 {
                             chunk = Some(Bytes::copy_from_slice(&data[..take]));
                             (take, ())
                         } else {
@@ -657,9 +713,21 @@ fn pump_tcp_flows(
                     }
                 });
                 if let Some(bytes) = chunk {
-                    chain.stats().add_tx(bytes.len() as u64);
-                    if tx.try_send(bytes).is_err() {
+                    let len = bytes.len() as u64;
+                    let Some(tx) = &flow.to_proxy else {
                         break;
+                    };
+                    match tx.try_send(bytes) {
+                        Ok(()) => {
+                            chain.stats().add_tx(len);
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => break,
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            flow.to_proxy = None;
+                            flow.client_eof_sent = true;
+                            sock.abort();
+                            break;
+                        }
                     }
                 } else {
                     break;
@@ -755,6 +823,7 @@ async fn run_tcp_proxy_flow(
     mut to_proxy_rx: mpsc::Receiver<Bytes>,
     proxy_tx: mpsc::Sender<ProxyToStack>,
     backpressure: Arc<FlowBackpressure>,
+    upload_notify: Arc<Notify>,
     chain: Arc<ProxyChain>,
     fake_ips: Arc<FakeIpTable>,
 ) {
@@ -773,6 +842,9 @@ async fn run_tcp_proxy_flow(
 
     let write_task = tokio::spawn(async move {
         while let Some(chunk) = to_proxy_rx.recv().await {
+            if to_proxy_rx.len() <= CHANNEL_DEPTH / 2 {
+                upload_notify.notify_one();
+            }
             if writer.write_all(&chunk).await.is_err() {
                 break;
             }
@@ -876,25 +948,35 @@ async fn run_udp_session(
             return;
         };
         let target_str = target.host_port_string();
+        if let Err(e) = sock.connect(&target_str).await {
+            debug!("UDP bypass connect({target_str}) failed: {e}");
+            return;
+        }
         let mut recv_buf = vec![0u8; 65_535];
+        let mut idle_deadline = tokio::time::Instant::now() + UDP_IDLE_TIMEOUT;
         loop {
             tokio::select! {
                 pkt = rx.recv() => {
                     let Some(data) = pkt else { break; };
+                    idle_deadline = tokio::time::Instant::now() + UDP_IDLE_TIMEOUT;
                     chain.stats().add_tx(data.len() as u64);
-                    let _ = sock.send_to(&data, &target_str).await;
+                    if sock.send(&data).await.is_err() {
+                        break;
+                    }
                 }
-                res = tokio::time::timeout(UDP_IDLE_TIMEOUT, sock.recv_from(&mut recv_buf)) => {
+                res = sock.recv(&mut recv_buf) => {
                     match res {
-                        Ok(Ok((n, _))) => {
+                        Ok(n) => {
+                            idle_deadline = tokio::time::Instant::now() + UDP_IDLE_TIMEOUT;
                             chain.stats().add_rx(n as u64);
                             if let Some(reply) = build_udp_packet(dst, src, &recv_buf[..n]) {
                                 let _ = raw_tun_tx.send(reply).await;
                             }
                         }
-                        _ => break,
+                        Err(_) => break,
                     }
                 }
+                () = tokio::time::sleep_until(idle_deadline) => break,
             }
         }
         return;
@@ -909,27 +991,34 @@ async fn run_udp_session(
     };
 
     let mut recv_buf = vec![0u8; 65_535];
+    let mut idle_deadline = tokio::time::Instant::now() + UDP_IDLE_TIMEOUT;
     loop {
         tokio::select! {
             pkt = rx.recv() => {
                 let Some(data) = pkt else { break; };
+                idle_deadline = tokio::time::Instant::now() + UDP_IDLE_TIMEOUT;
                 chain.stats().add_tx(data.len() as u64);
                 if let Err(e) = relay.send_to(&target, &data).await {
                     debug!("SOCKS5 UDP send_to({target}) failed: {e}");
                     break;
                 }
             }
-            res = tokio::time::timeout(UDP_IDLE_TIMEOUT, relay.recv_from(&mut recv_buf)) => {
+            res = relay.recv_from(&mut recv_buf) => {
                 match res {
-                    Ok(Ok((_from_target, n))) => {
+                    Ok((_from_target, n)) => {
+                        idle_deadline = tokio::time::Instant::now() + UDP_IDLE_TIMEOUT;
                         chain.stats().add_rx(n as u64);
                         if let Some(reply) = build_udp_packet(dst, src, &recv_buf[..n]) {
                             let _ = raw_tun_tx.send(reply).await;
                         }
                     }
-                    _ => break,
+                    Err(RustyError::ProxyProtocol { .. }) => {
+                        continue;
+                    }
+                    Err(_) => break,
                 }
             }
+            () = tokio::time::sleep_until(idle_deadline) => break,
         }
     }
 }

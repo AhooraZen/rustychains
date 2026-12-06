@@ -43,8 +43,13 @@ fn parse_ipv4(pkt: &[u8]) -> ParsedPacket<'_> {
     if ihl < 20 || pkt.len() < ihl {
         return ParsedPacket::Other;
     }
-    let total_len = usize::from(u16::from_be_bytes([pkt[2], pkt[3]])).min(pkt.len());
-    if total_len < ihl {
+    // Reject non-initial or more-fragments IPv4 packets (MF=0x2000 or fragment offset != 0).
+    let frag_field = u16::from_be_bytes([pkt[6], pkt[7]]);
+    if (frag_field & 0x3FFF) != 0 {
+        return ParsedPacket::Other;
+    }
+    let total_len = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
+    if total_len < ihl || total_len > pkt.len() {
         return ParsedPacket::Other;
     }
     let proto = pkt[9];
@@ -58,7 +63,10 @@ fn parse_ipv6(pkt: &[u8]) -> ParsedPacket<'_> {
         return ParsedPacket::Other;
     }
     let payload_len = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
-    let end = (40 + payload_len).min(pkt.len());
+    let end = 40 + payload_len;
+    if end > pkt.len() {
+        return ParsedPacket::Other;
+    }
     let next_hdr = pkt[6];
     let mut src_octets = [0u8; 16];
     let mut dst_octets = [0u8; 16];
@@ -72,7 +80,7 @@ fn parse_ipv6(pkt: &[u8]) -> ParsedPacket<'_> {
 fn parse_l4(proto: u8, src_ip: IpAddr, dst_ip: IpAddr, l4: &[u8]) -> ParsedPacket<'_> {
     match proto {
         IPPROTO_TCP => {
-            if l4.len() < 14 {
+            if l4.len() < 20 {
                 return ParsedPacket::Other;
             }
             let src_port = u16::from_be_bytes([l4[0], l4[1]]);
@@ -90,8 +98,8 @@ fn parse_l4(proto: u8, src_ip: IpAddr, dst_ip: IpAddr, l4: &[u8]) -> ParsedPacke
             }
             let src_port = u16::from_be_bytes([l4[0], l4[1]]);
             let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
-            let udp_len = usize::from(u16::from_be_bytes([l4[4], l4[5]])).min(l4.len());
-            if udp_len < 8 {
+            let udp_len = usize::from(u16::from_be_bytes([l4[4], l4[5]]));
+            if udp_len < 8 || udp_len > l4.len() {
                 return ParsedPacket::Other;
             }
             ParsedPacket::Udp {
@@ -238,5 +246,45 @@ mod tests {
             }
             _ => panic!("expected UDP v6 packet"),
         }
+    }
+
+    #[test]
+    fn rejects_ipv4_fragments_and_truncated_packets() {
+        let s4: SocketAddr = "10.254.0.1:53".parse().expect("s4");
+        let d4: SocketAddr = "10.254.0.2:45123".parse().expect("d4");
+        let base_v4 = build_udp_packet(s4, d4, b"hello").expect("pkt4");
+
+        // MF flag set (0x2000)
+        let mut mf_pkt = base_v4.clone();
+        mf_pkt[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        assert!(matches!(parse_ip_packet(&mf_pkt), ParsedPacket::Other));
+
+        // Non-zero fragment offset (0x0001)
+        let mut off_pkt = base_v4.clone();
+        off_pkt[6..8].copy_from_slice(&0x0001u16.to_be_bytes());
+        assert!(matches!(parse_ip_packet(&off_pkt), ParsedPacket::Other));
+
+        // Truncated IPv4 (total_len > pkt.len())
+        let trunc_v4 = &base_v4[..base_v4.len() - 1];
+        assert!(matches!(parse_ip_packet(trunc_v4), ParsedPacket::Other));
+
+        // Truncated IPv6 (40 + payload_len > pkt.len())
+        let s6: SocketAddr = "[fd00:7273::1]:53".parse().expect("s6");
+        let d6: SocketAddr = "[fd00:7273::2]:45124".parse().expect("d6");
+        let base_v6 = build_udp_packet(s6, d6, b"hello").expect("pkt6");
+        let trunc_v6 = &base_v6[..base_v6.len() - 1];
+        assert!(matches!(parse_ip_packet(trunc_v6), ParsedPacket::Other));
+
+        // Truncated UDP (udp_len > l4.len())
+        let mut bad_udp = base_v4.clone();
+        bad_udp[24..26].copy_from_slice(&999u16.to_be_bytes());
+        assert!(matches!(parse_ip_packet(&bad_udp), ParsedPacket::Other));
+
+        // TCP header shorter than 20 bytes
+        let mut short_tcp = vec![0u8; 20 + 19];
+        short_tcp[0] = 0x45;
+        short_tcp[2..4].copy_from_slice(&(39u16).to_be_bytes());
+        short_tcp[9] = IPPROTO_TCP;
+        assert!(matches!(parse_ip_packet(&short_tcp), ParsedPacket::Other));
     }
 }
