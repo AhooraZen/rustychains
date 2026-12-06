@@ -15,12 +15,12 @@ use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::runtime::Handle;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, trace, warn};
 
@@ -34,7 +34,10 @@ const COPY_BUF_SIZE: usize = 64 * 1024;
 const UDP_SESSION_IDLE: Duration = Duration::from_secs(60);
 const BRIDGE_IDLE_TTL: Duration = Duration::from_secs(120);
 const BRIDGE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+const BRIDGE_EVICT_GRACE: Duration = Duration::from_secs(5);
 const BRIDGE_MAX_ENTRIES: usize = 256;
+const MAX_CONCURRENT_TCP_DNS: usize = 64;
+const TCP_DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SOCKET_TYPE_CACHE_ENTRIES: usize = 4096;
 const MAX_SENDMMSG_VLEN: usize = 1024;
 
@@ -44,6 +47,7 @@ const BLOCKED_UNIX_DNS_SOCKETS: &[&str] = &[
     "/run/systemd/resolve/io.systemd.Resolve",
     "/run/systemd/resolve/io.systemd.Resolve.Monitor",
     "/run/avahi-daemon/socket",
+    "/run/nscd/socket",
     "/dev/socket/dnsproxyd",
     "/dev/socket/mdnsd",
 ];
@@ -183,7 +187,30 @@ fn set_syscall_return(tid: libc::pid_t, ret: i64) -> bool {
 struct BridgeEntry {
     port: u16,
     last_used_ms: Arc<AtomicU64>,
+    active_sessions: Arc<AtomicUsize>,
     task: JoinHandle<()>,
+}
+
+struct SessionGuard(Arc<AtomicUsize>);
+
+impl SessionGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn is_transient_accept_or_recv_err(err: &std::io::Error) -> bool {
+    !matches!(
+        err.raw_os_error(),
+        Some(libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP)
+    )
 }
 
 fn elapsed_ms(epoch: Instant) -> u64 {
@@ -214,6 +241,7 @@ fn evict_if_full(
     map: &mut HashMap<(SocketAddr, bool), BridgeEntry>,
     now_ms: u64,
     ttl_ms: u64,
+    grace_ms: u64,
     max_entries: usize,
 ) {
     if map.len() < max_entries {
@@ -223,6 +251,12 @@ fn evict_if_full(
     while map.len() >= max_entries {
         let oldest_key = map
             .iter()
+            .filter(|(_, entry)| {
+                let last = entry.last_used_ms.load(Ordering::Relaxed);
+                let within_grace = now_ms.saturating_sub(last) < grace_ms;
+                let has_active_sessions = entry.active_sessions.load(Ordering::Relaxed) > 0;
+                !within_grace && !has_active_sessions
+            })
             .min_by_key(|(_, entry)| entry.last_used_ms.load(Ordering::Relaxed))
             .map(|(&k, _)| k);
         let Some(key) = oldest_key else {
@@ -240,8 +274,10 @@ struct BridgeRegistry {
     handle: Handle,
     chain: Arc<ProxyChain>,
     fake_ips: Arc<FakeIpTable>,
+    tcp_dns_sem: Arc<Semaphore>,
     epoch: Instant,
     idle_ttl: Duration,
+    evict_grace: Duration,
     max_entries: usize,
     tcp_map: Mutex<HashMap<(SocketAddr, bool), BridgeEntry>>,
     udp_map: Mutex<HashMap<(SocketAddr, bool), BridgeEntry>>,
@@ -256,6 +292,7 @@ impl BridgeRegistry {
             fake_ips,
             BRIDGE_IDLE_TTL,
             BRIDGE_SWEEP_INTERVAL,
+            BRIDGE_EVICT_GRACE,
             BRIDGE_MAX_ENTRIES,
         )
     }
@@ -266,14 +303,17 @@ impl BridgeRegistry {
         fake_ips: Arc<FakeIpTable>,
         idle_ttl: Duration,
         sweep_interval: Duration,
+        evict_grace: Duration,
         max_entries: usize,
     ) -> Arc<Self> {
         let registry = Arc::new(Self {
             handle: handle.clone(),
             chain,
             fake_ips,
+            tcp_dns_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_DNS)),
             epoch: Instant::now(),
             idle_ttl,
+            evict_grace,
             max_entries: max_entries.max(1),
             tcp_map: Mutex::new(HashMap::new()),
             udp_map: Mutex::new(HashMap::new()),
@@ -304,6 +344,10 @@ impl BridgeRegistry {
 
     fn ttl_ms(&self) -> u64 {
         self.idle_ttl.as_millis().min(u64::MAX as u128) as u64
+    }
+
+    fn grace_ms(&self) -> u64 {
+        self.evict_grace.as_millis().min(u64::MAX as u128) as u64
     }
 
     fn sweep_idle(&self) {
@@ -340,25 +384,36 @@ impl BridgeRegistry {
 
         let chain = Arc::clone(&self.chain);
         let fake_ips = Arc::clone(&self.fake_ips);
+        let tcp_dns_sem = Arc::clone(&self.tcp_dns_sem);
         let epoch = self.epoch;
         let last_used_ms = Arc::new(AtomicU64::new(now_ms));
         let task_last_used = Arc::clone(&last_used_ms);
+        let active_sessions = Arc::new(AtomicUsize::new(0));
 
         let task = self.handle.spawn(async move {
             let Ok(listener) = TcpListener::from_std(std_listener) else {
                 return;
             };
             loop {
-                let Ok((mut client, _)) = listener.accept().await else {
-                    break;
+                let (mut client, _) = match listener.accept().await {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        if !is_transient_accept_or_recv_err(&e) {
+                            break;
+                        }
+                        debug!("ptrace TCP bridge accept transient error: {e}");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
                 };
                 task_last_used.store(elapsed_ms(epoch), Ordering::Relaxed);
                 let _ = client.set_nodelay(true);
                 let chain = Arc::clone(&chain);
                 let fake_ips = Arc::clone(&fake_ips);
+                let tcp_dns_sem = Arc::clone(&tcp_dns_sem);
                 tokio::spawn(async move {
                     if dst.port() == 53 {
-                        handle_tcp_dns_bridge(client, chain, fake_ips).await;
+                        handle_tcp_dns_bridge(client, chain, fake_ips, tcp_dns_sem).await;
                         return;
                     }
                     chain.stats().inc_tcp();
@@ -388,12 +443,19 @@ impl BridgeRegistry {
         });
 
         let mut map = self.tcp_map.lock();
-        evict_if_full(&mut map, self.now_ms(), self.ttl_ms(), self.max_entries);
+        evict_if_full(
+            &mut map,
+            self.now_ms(),
+            self.ttl_ms(),
+            self.grace_ms(),
+            self.max_entries,
+        );
         if let Some(old) = map.insert(
             (dst, is_v6),
             BridgeEntry {
                 port,
                 last_used_ms,
+                active_sessions,
                 task,
             },
         ) {
@@ -427,6 +489,8 @@ impl BridgeRegistry {
         let epoch = self.epoch;
         let last_used_ms = Arc::new(AtomicU64::new(now_ms));
         let task_last_used = Arc::clone(&last_used_ms);
+        let active_sessions = Arc::new(AtomicUsize::new(0));
+        let task_active_sessions = Arc::clone(&active_sessions);
 
         let task = self.handle.spawn(async move {
             let Ok(sock) = UdpSocket::from_std(std_sock).map(Arc::new) else {
@@ -435,8 +499,16 @@ impl BridgeRegistry {
             let mut sessions: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();
             let mut buf = vec![0u8; 65_535];
             loop {
-                let Ok((n, client_addr)) = sock.recv_from(&mut buf).await else {
-                    break;
+                let (n, client_addr) = match sock.recv_from(&mut buf).await {
+                    Ok(pkt) => pkt,
+                    Err(e) => {
+                        if !is_transient_accept_or_recv_err(&e) {
+                            break;
+                        }
+                        debug!("ptrace UDP bridge recv_from transient error: {e}");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
                 };
                 task_last_used.store(elapsed_ms(epoch), Ordering::Relaxed);
                 let payload = buf[..n].to_vec();
@@ -444,8 +516,10 @@ impl BridgeRegistry {
                     let sock_clone = Arc::clone(&sock);
                     let chain = Arc::clone(&chain);
                     let fake_ips = Arc::clone(&fake_ips);
+                    let reply_last_used = Arc::clone(&task_last_used);
                     tokio::spawn(async move {
                         if let Ok(resp) = dns::handle_dns_query(&payload, &chain, &fake_ips).await {
+                            reply_last_used.store(elapsed_ms(epoch), Ordering::Relaxed);
                             let _ = sock_clone.send_to(&resp, client_addr).await;
                         }
                     });
@@ -461,12 +535,17 @@ impl BridgeRegistry {
                             let _ = ntx.try_send(returned);
                             sessions.insert(client_addr, ntx);
                             spawn_ptrace_udp_session(
-                                Arc::clone(&sock),
-                                client_addr,
-                                dst,
+                                UdpSessionContext {
+                                    local_sock: Arc::clone(&sock),
+                                    client_addr,
+                                    dst,
+                                    chain: Arc::clone(&chain),
+                                    fake_ips: Arc::clone(&fake_ips),
+                                    last_used_ms: Arc::clone(&task_last_used),
+                                    epoch,
+                                    active_sessions: Arc::clone(&task_active_sessions),
+                                },
                                 nrx,
-                                Arc::clone(&chain),
-                                Arc::clone(&fake_ips),
                             );
                             continue;
                         }
@@ -476,23 +555,35 @@ impl BridgeRegistry {
                 let _ = ntx.try_send(payload);
                 sessions.insert(client_addr, ntx);
                 spawn_ptrace_udp_session(
-                    Arc::clone(&sock),
-                    client_addr,
-                    dst,
+                    UdpSessionContext {
+                        local_sock: Arc::clone(&sock),
+                        client_addr,
+                        dst,
+                        chain: Arc::clone(&chain),
+                        fake_ips: Arc::clone(&fake_ips),
+                        last_used_ms: Arc::clone(&task_last_used),
+                        epoch,
+                        active_sessions: Arc::clone(&task_active_sessions),
+                    },
                     nrx,
-                    Arc::clone(&chain),
-                    Arc::clone(&fake_ips),
                 );
             }
         });
 
         let mut map = self.udp_map.lock();
-        evict_if_full(&mut map, self.now_ms(), self.ttl_ms(), self.max_entries);
+        evict_if_full(
+            &mut map,
+            self.now_ms(),
+            self.ttl_ms(),
+            self.grace_ms(),
+            self.max_entries,
+        );
         if let Some(old) = map.insert(
             (dst, is_v6),
             BridgeEntry {
                 port,
                 last_used_ms,
+                active_sessions,
                 task,
             },
         ) {
@@ -520,36 +611,71 @@ async fn handle_tcp_dns_bridge(
     mut client: TcpStream,
     chain: Arc<ProxyChain>,
     fake_ips: Arc<FakeIpTable>,
+    sem: Arc<Semaphore>,
 ) {
+    let Ok(Ok(_permit)) = tokio::time::timeout(TCP_DNS_TIMEOUT, sem.acquire()).await else {
+        return;
+    };
     let mut len_buf = [0u8; 2];
-    while client.read_exact(&mut len_buf).await.is_ok() {
+    while matches!(
+        tokio::time::timeout(TCP_DNS_TIMEOUT, client.read_exact(&mut len_buf)).await,
+        Ok(Ok(_))
+    ) {
         let msg_len = usize::from(u16::from_be_bytes(len_buf));
         let mut query = vec![0u8; msg_len];
-        if client.read_exact(&mut query).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(TCP_DNS_TIMEOUT, client.read_exact(&mut query)).await,
+            Ok(Ok(_))
+        ) {
             break;
         }
-        if let Ok(resp) = dns::handle_dns_query(&query, &chain, &fake_ips).await {
-            let Ok(rlen) = u16::try_from(resp.len()) else {
-                break;
-            };
-            if client.write_all(&rlen.to_be_bytes()).await.is_err()
-                || client.write_all(&resp).await.is_err()
-            {
-                break;
-            }
+        let Ok(Ok(resp)) = tokio::time::timeout(
+            TCP_DNS_TIMEOUT,
+            dns::handle_dns_query(&query, &chain, &fake_ips),
+        )
+        .await
+        else {
+            break;
+        };
+        let Ok(rlen) = u16::try_from(resp.len()) else {
+            break;
+        };
+        if !matches!(
+            tokio::time::timeout(TCP_DNS_TIMEOUT, client.write_all(&rlen.to_be_bytes())).await,
+            Ok(Ok(_))
+        ) || !matches!(
+            tokio::time::timeout(TCP_DNS_TIMEOUT, client.write_all(&resp)).await,
+            Ok(Ok(_))
+        ) {
+            break;
         }
     }
 }
 
-fn spawn_ptrace_udp_session(
+struct UdpSessionContext {
     local_sock: Arc<UdpSocket>,
     client_addr: SocketAddr,
     dst: SocketAddr,
-    mut rx: mpsc::Receiver<Vec<u8>>,
     chain: Arc<ProxyChain>,
     fake_ips: Arc<FakeIpTable>,
-) {
+    last_used_ms: Arc<AtomicU64>,
+    epoch: Instant,
+    active_sessions: Arc<AtomicUsize>,
+}
+
+fn spawn_ptrace_udp_session(ctx: UdpSessionContext, mut rx: mpsc::Receiver<Vec<u8>>) {
     tokio::spawn(async move {
+        let UdpSessionContext {
+            local_sock,
+            client_addr,
+            dst,
+            chain,
+            fake_ips,
+            last_used_ms,
+            epoch,
+            active_sessions,
+        } = ctx;
+        let _guard = SessionGuard::new(active_sessions);
         chain.stats().inc_udp_session();
         let target = fake_ips.resolve_target(dst);
         let Ok(relay) = chain.dial_udp_associate().await else {
@@ -562,6 +688,7 @@ fn spawn_ptrace_udp_session(
             tokio::select! {
                 pkt = rx.recv() => {
                     let Some(data) = pkt else { break; };
+                    last_used_ms.store(elapsed_ms(epoch), Ordering::Relaxed);
                     chain.stats().add_tx(data.len() as u64);
                     if relay.send_to(&target, &data).await.is_err() {
                         break;
@@ -570,6 +697,7 @@ fn spawn_ptrace_udp_session(
                 res = tokio::time::timeout(UDP_SESSION_IDLE, relay.recv_from(&mut rbuf)) => {
                     match res {
                         Ok(Ok((_, rn))) => {
+                            last_used_ms.store(elapsed_ms(epoch), Ordering::Relaxed);
                             chain.stats().add_rx(rn as u64);
                             let _ = local_sock.send_to(&rbuf[..rn], client_addr).await;
                         }
@@ -642,19 +770,19 @@ impl SocketTypeCache {
     where
         F: FnOnce(libc::pid_t, libc::pid_t, libc::c_int) -> SocketProbeResult,
     {
-        if self.pidfd_getfd_unavailable {
-            return false;
-        }
         let tgid = self.resolve_tgid_cached(tid);
+        if self.pidfd_getfd_unavailable {
+            return probe_socket_dgram_proc(tgid, fd);
+        }
 
         match probe(tid, tgid, fd) {
             SocketProbeResult::Known(is_dgram) => is_dgram,
             SocketProbeResult::Unsupported(errno) => {
-                debug!(
-                    "pidfd_getfd unavailable (errno={errno}); falling back to TCP assumption for connect()"
+                warn!(
+                    "pidfd_getfd unavailable (errno={errno}); falling back to /proc/<tgid>/net/udp{{,6}} socket inode lookup"
                 );
                 self.pidfd_getfd_unavailable = true;
-                false
+                probe_socket_dgram_proc(tgid, fd)
             }
             SocketProbeResult::TransientError => false,
         }
@@ -666,6 +794,53 @@ impl SocketTypeCache {
 
     fn evict_tgid_for_tid(&mut self, tid: libc::pid_t) {
         self.tid_to_tgid.remove(&tid);
+    }
+}
+
+/// Writes a static message to stderr using only async-signal-safe `libc::write`.
+///
+/// # Safety
+/// Safe to call in a post-`fork()` child before `execvp()`.
+unsafe fn write_child_stderr(msg: &[u8]) {
+    let mut offset = 0usize;
+    while offset < msg.len() {
+        // SAFETY: `msg[offset..]` is a valid static byte slice.
+        let n = unsafe {
+            libc::write(
+                libc::STDERR_FILENO,
+                msg[offset..].as_ptr().cast::<libc::c_void>(),
+                msg.len() - offset,
+            )
+        };
+        if n <= 0 {
+            break;
+        }
+        offset += n as usize;
+    }
+}
+
+fn ptrace_resume(tid: libc::pid_t, use_syscall: bool, sig: libc::c_int) {
+    let req = if use_syscall {
+        libc::PTRACE_SYSCALL
+    } else {
+        libc::PTRACE_CONT
+    };
+    // SAFETY: resuming stopped tracee `tid` with `PTRACE_CONT` or `PTRACE_SYSCALL`.
+    let rc = unsafe {
+        libc::ptrace(
+            req,
+            tid,
+            ptr::null_mut::<libc::c_void>(),
+            sig as usize as *mut libc::c_void,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ESRCH) {
+            warn!(
+                "ptrace resume failed for tid={tid} (use_syscall={use_syscall}, sig={sig}): {err}"
+            );
+        }
     }
 }
 
@@ -685,6 +860,8 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut argv: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+    argv.push(ptr::null());
 
     // SAFETY: getpid() is always safe.
     let parent_pid = unsafe { libc::getpid() };
@@ -699,7 +876,7 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
     }
 
     if child_pid == 0 {
-        // SAFETY: tracee setup in freshly forked child.
+        // SAFETY: tracee setup in freshly forked child using only async-signal-safe calls.
         unsafe {
             libc::prctl(
                 libc::PR_SET_PDEATHSIG,
@@ -718,27 +895,18 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
                 ptr::null_mut::<libc::c_void>(),
             ) != 0
             {
-                eprintln!(
-                    "[rustychains] PTRACE_TRACEME failed: {}",
-                    std::io::Error::last_os_error()
-                );
+                write_child_stderr(b"[rustychains] PTRACE_TRACEME failed\n");
                 libc::_exit(126);
             }
-            if let Err(e) = install_seccomp_trace_filter() {
-                eprintln!("[rustychains] seccomp-BPF setup failed: {e}");
+            if install_seccomp_trace_filter().is_err() {
+                write_child_stderr(b"[rustychains] seccomp-BPF setup failed\n");
                 libc::_exit(126);
             }
             libc::raise(libc::SIGSTOP);
 
-            let mut argv: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
-            argv.push(ptr::null());
             libc::execvp(c_args[0].as_ptr(), argv.as_ptr());
-            eprintln!(
-                "[rustychains] execvp('{}') failed: {}",
-                c_args[0].to_string_lossy(),
-                std::io::Error::last_os_error()
-            );
-            libc::_exit(127);
+            write_child_stderr(b"[rustychains] execvp failed\n");
+            libc::_exit(126);
         }
     }
 
@@ -749,11 +917,23 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
     let registry = BridgeRegistry::new(rt.handle().clone(), Arc::clone(&chain), fake_ips);
 
     let mut status: libc::c_int = 0;
-    // SAFETY: waiting on our newly forked tracee child.
-    if unsafe { libc::waitpid(child_pid, &raw mut status, 0) } < 0 {
+    let wait_rc = loop {
+        // SAFETY: waiting on our newly forked tracee child; retry on EINTR.
+        let rc = unsafe { libc::waitpid(child_pid, &raw mut status, 0) };
+        if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break rc;
+    };
+    if wait_rc < 0 {
         return Err(RustyError::Ptrace(format!(
             "initial waitpid failed: {}",
             std::io::Error::last_os_error()
+        )));
+    }
+    if !libc::WIFSTOPPED(status) {
+        return Err(RustyError::Ptrace(format!(
+            "tracee did not stop on initial waitpid (status={status:#x})"
         )));
     }
 
@@ -779,15 +959,7 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
             std::io::Error::last_os_error()
         )));
     }
-    // SAFETY: resuming tracee to execute target command.
-    unsafe {
-        libc::ptrace(
-            libc::PTRACE_CONT,
-            child_pid,
-            ptr::null_mut::<libc::c_void>(),
-            ptr::null_mut::<libc::c_void>(),
-        );
-    }
+    ptrace_resume(child_pid, false, 0);
 
     let mut pending_exits: HashMap<libc::pid_t, PendingExitAction> = HashMap::new();
     let mut socket_cache = SocketTypeCache::new();
@@ -844,20 +1016,7 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
                 &mut pending_exits,
                 &mut socket_cache,
             );
-            let req = if need_exit_trap {
-                libc::PTRACE_SYSCALL
-            } else {
-                libc::PTRACE_CONT
-            };
-            // SAFETY: resuming stopped tracee.
-            unsafe {
-                libc::ptrace(
-                    req,
-                    tid,
-                    ptr::null_mut::<libc::c_void>(),
-                    ptr::null_mut::<libc::c_void>(),
-                );
-            }
+            ptrace_resume(tid, need_exit_trap, 0);
         } else if sig == (libc::SIGTRAP | 0x80) {
             if let Some(action) = pending_exits.remove(&tid) {
                 match action {
@@ -877,56 +1036,72 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
                     }
                 }
             }
-            // SAFETY: resuming stopped tracee.
-            unsafe {
-                libc::ptrace(
-                    libc::PTRACE_CONT,
-                    tid,
-                    ptr::null_mut::<libc::c_void>(),
-                    ptr::null_mut::<libc::c_void>(),
-                );
-            }
+            ptrace_resume(tid, false, 0);
         } else if sig == libc::SIGTRAP && event != 0 {
             if event == libc::PTRACE_EVENT_EXEC {
                 socket_cache.evict_tgid_for_tid(tid);
             }
-            // SAFETY: resuming stopped tracee after fork/clone/vfork/exec event.
-            unsafe {
-                libc::ptrace(
-                    libc::PTRACE_CONT,
-                    tid,
-                    ptr::null_mut::<libc::c_void>(),
-                    ptr::null_mut::<libc::c_void>(),
-                );
-            }
+            ptrace_resume(tid, pending_exits.contains_key(&tid), 0);
         } else if sig == libc::SIGSTOP && seen_tids.insert(tid) {
-            // SAFETY: suppressing initial attach SIGSTOP for newly cloned/forked tid.
-            unsafe {
-                libc::ptrace(
-                    libc::PTRACE_CONT,
-                    tid,
-                    ptr::null_mut::<libc::c_void>(),
-                    ptr::null_mut::<libc::c_void>(),
-                );
-            }
+            ptrace_resume(tid, pending_exits.contains_key(&tid), 0);
         } else {
             seen_tids.insert(tid);
             let deliver_sig = if sig == libc::SIGTRAP { 0 } else { sig };
-            // SAFETY: resuming tracee with real application signal.
-            unsafe {
-                libc::ptrace(
-                    libc::PTRACE_CONT,
-                    tid,
-                    ptr::null_mut::<libc::c_void>(),
-                    deliver_sig as usize as *mut libc::c_void,
-                );
-            }
+            ptrace_resume(tid, pending_exits.contains_key(&tid), deliver_sig);
         }
     }
 
     drop(registry);
     rt.shutdown_timeout(Duration::from_millis(200));
     Ok(root_exit_code.unwrap_or(0))
+}
+
+enum RedirectOutcome {
+    Redirected(PendingRestore),
+    Passthrough,
+    BlockedUnixDns,
+    FailedClosed,
+}
+
+fn fail_syscall_with_errno(
+    tid: libc::pid_t,
+    errno: libc::c_int,
+    pending_exits: &mut HashMap<libc::pid_t, PendingExitAction>,
+) -> bool {
+    if skip_syscall(tid) {
+        pending_exits.insert(tid, PendingExitAction::SetReturnValue(-i64::from(errno)));
+        true
+    } else {
+        false
+    }
+}
+
+fn rollback_restores(tid: libc::pid_t, restores: Vec<PendingRestore>) {
+    for restore in restores {
+        if let Err(e) = write_tracee_mem(tid, restore.addr_ptr, &restore.original_bytes) {
+            debug!("failed to roll back tracee sockaddr for tid={tid}: {e}");
+        }
+    }
+}
+
+fn apply_single_redirect(
+    tid: libc::pid_t,
+    outcome: RedirectOutcome,
+    pending_exits: &mut HashMap<libc::pid_t, PendingExitAction>,
+) -> bool {
+    match outcome {
+        RedirectOutcome::Redirected(restore) => {
+            pending_exits.insert(tid, PendingExitAction::RestoreMemory(vec![restore]));
+            true
+        }
+        RedirectOutcome::Passthrough => false,
+        RedirectOutcome::BlockedUnixDns => {
+            fail_syscall_with_errno(tid, libc::ENOENT, pending_exits)
+        }
+        RedirectOutcome::FailedClosed => {
+            fail_syscall_with_errno(tid, libc::ENETUNREACH, pending_exits)
+        }
+    }
 }
 
 fn handle_seccomp_stop(
@@ -955,15 +1130,9 @@ fn handle_seccomp_stop(
             // PORT-03: Block local DNS daemon Unix sockets with -ENOENT so libc/nss-resolve
             // falls back to UDP port 53 DNS, which ptrace intercepts.
             if let Some(sun_path) = parse_unix_sun_path(&orig_bytes) {
-                if BLOCKED_UNIX_DNS_SOCKETS.contains(&sun_path) {
+                if is_blocked_unix_dns_socket(sun_path) {
                     trace!("ptrace blocking AF_UNIX DNS socket '{sun_path}' with -ENOENT");
-                    if skip_syscall(tid) {
-                        pending_exits.insert(
-                            tid,
-                            PendingExitAction::SetReturnValue(-i64::from(libc::ENOENT)),
-                        );
-                        return true;
-                    }
+                    return fail_syscall_with_errno(tid, libc::ENOENT, pending_exits);
                 }
                 return false;
             }
@@ -983,27 +1152,21 @@ fn handle_seccomp_stop(
             }
 
             let is_udp = socket_cache.is_dgram(tid, fd);
-            let Some(restore) = rewrite_sockaddr_for_target(
+            let outcome = rewrite_sockaddr_for_target(
                 tid, addr_ptr, orig_bytes, dst, is_v6, is_udp, registry,
-            ) else {
-                return false;
-            };
-            pending_exits.insert(tid, PendingExitAction::RestoreMemory(vec![restore]));
-            true
+            );
+            apply_single_redirect(tid, outcome, pending_exits)
         }
         SYS_SENDTO => {
             let addr_ptr = regs.args[4];
             let addr_len = regs.args[5] as usize;
-            if addr_ptr == 0 || !(16..=128).contains(&addr_len) {
+            if addr_ptr == 0 || !(3..=128).contains(&addr_len) {
                 return false;
             }
-            let Some(restore) =
-                prepare_sockaddr_redirect(tid, addr_ptr, addr_len, true, registry, chain)
-            else {
-                return false;
-            };
-            pending_exits.insert(tid, PendingExitAction::RestoreMemory(vec![restore]));
-            true
+            let is_udp = (regs.args[3] as libc::c_int & libc::MSG_FASTOPEN) == 0;
+            let outcome =
+                prepare_sockaddr_redirect(tid, addr_ptr, addr_len, is_udp, registry, chain);
+            apply_single_redirect(tid, outcome, pending_exits)
         }
         SYS_SENDMSG => {
             let msghdr_ptr = regs.args[1];
@@ -1018,16 +1181,13 @@ fn handle_seccomp_stop(
             let hdr: libc::msghdr = unsafe { ptr::read_unaligned(hdr_bytes.as_ptr().cast()) };
             let name_ptr = hdr.msg_name as u64;
             let name_len = hdr.msg_namelen as usize;
-            if name_ptr == 0 || !(16..=128).contains(&name_len) {
+            if name_ptr == 0 || !(3..=128).contains(&name_len) {
                 return false;
             }
-            let Some(restore) =
-                prepare_sockaddr_redirect(tid, name_ptr, name_len, true, registry, chain)
-            else {
-                return false;
-            };
-            pending_exits.insert(tid, PendingExitAction::RestoreMemory(vec![restore]));
-            true
+            let is_udp = (regs.args[2] as libc::c_int & libc::MSG_FASTOPEN) == 0;
+            let outcome =
+                prepare_sockaddr_redirect(tid, name_ptr, name_len, is_udp, registry, chain);
+            apply_single_redirect(tid, outcome, pending_exits)
         }
         SYS_SENDMMSG => {
             let msgvec_ptr = regs.args[1];
@@ -1035,6 +1195,7 @@ fn handle_seccomp_stop(
             if msgvec_ptr == 0 || vlen == 0 {
                 return false;
             }
+            let is_udp = (regs.args[3] as libc::c_int & libc::MSG_FASTOPEN) == 0;
             let entry_size = mem::size_of::<libc::mmsghdr>();
             let Some(total_bytes) = entry_size.checked_mul(vlen) else {
                 return false;
@@ -1053,16 +1214,23 @@ fn handle_seccomp_stop(
                     unsafe { ptr::read_unaligned(vec_bytes.as_ptr().add(offset).cast()) };
                 let name_ptr = mhdr.msg_hdr.msg_name as u64;
                 let name_len = mhdr.msg_hdr.msg_namelen as usize;
-                if name_ptr == 0 || !(16..=128).contains(&name_len) {
+                if name_ptr == 0 || !(3..=128).contains(&name_len) {
                     continue;
                 }
                 if !rewritten_ptrs.insert(name_ptr) {
                     continue;
                 }
-                if let Some(restore) =
-                    prepare_sockaddr_redirect(tid, name_ptr, name_len, true, registry, chain)
-                {
-                    restores.push(restore);
+                match prepare_sockaddr_redirect(tid, name_ptr, name_len, is_udp, registry, chain) {
+                    RedirectOutcome::Redirected(restore) => restores.push(restore),
+                    RedirectOutcome::Passthrough => {}
+                    RedirectOutcome::BlockedUnixDns => {
+                        rollback_restores(tid, restores);
+                        return fail_syscall_with_errno(tid, libc::ENOENT, pending_exits);
+                    }
+                    RedirectOutcome::FailedClosed => {
+                        rollback_restores(tid, restores);
+                        return fail_syscall_with_errno(tid, libc::ENETUNREACH, pending_exits);
+                    }
                 }
             }
 
@@ -1084,18 +1252,30 @@ fn prepare_sockaddr_redirect(
     is_udp: bool,
     registry: &Arc<BridgeRegistry>,
     chain: &Arc<ProxyChain>,
-) -> Option<PendingRestore> {
-    let orig_bytes = read_tracee_mem(tid, addr_ptr, addr_len).ok()?;
-    let (dst, is_v6) = parse_sockaddr(&orig_bytes)?;
+) -> RedirectOutcome {
+    let Ok(orig_bytes) = read_tracee_mem(tid, addr_ptr, addr_len) else {
+        return RedirectOutcome::Passthrough;
+    };
+    if let Some(sun_path) = parse_unix_sun_path(&orig_bytes) {
+        return if is_blocked_unix_dns_socket(sun_path) {
+            trace!("ptrace blocking AF_UNIX DNS socket '{sun_path}' with -ENOENT");
+            RedirectOutcome::BlockedUnixDns
+        } else {
+            RedirectOutcome::Passthrough
+        };
+    }
+    let Some((dst, is_v6)) = parse_sockaddr(&orig_bytes) else {
+        return RedirectOutcome::Passthrough;
+    };
 
     if is_loopback_ip(dst.ip()) && dst.port() != 53 {
-        return None;
+        return RedirectOutcome::Passthrough;
     }
 
     let target = registry.fake_ips.resolve_target(dst);
     if dst.port() != 53 && chain.should_bypass(&target) {
         chain.stats().inc_bypass();
-        return None;
+        return RedirectOutcome::Passthrough;
     }
 
     rewrite_sockaddr_for_target(tid, addr_ptr, orig_bytes, dst, is_v6, is_udp, registry)
@@ -1109,13 +1289,13 @@ fn rewrite_sockaddr_for_target(
     is_v6: bool,
     is_udp: bool,
     registry: &Arc<BridgeRegistry>,
-) -> Option<PendingRestore> {
+) -> RedirectOutcome {
     let mapped_port = if is_udp {
         match registry.get_or_spawn_udp(dst, is_v6) {
             Ok(p) => p,
             Err(e) => {
                 warn!("ptrace failed to spawn UDP bridge for {dst}: {e}");
-                return None;
+                return RedirectOutcome::FailedClosed;
             }
         }
     } else {
@@ -1123,17 +1303,21 @@ fn rewrite_sockaddr_for_target(
             Ok(p) => p,
             Err(e) => {
                 warn!("ptrace failed to spawn TCP bridge for {dst}: {e}");
-                return None;
+                return RedirectOutcome::FailedClosed;
             }
         }
     };
 
     let rewritten = build_loopback_sockaddr(is_v6, mapped_port, orig_bytes.len());
-    if write_tracee_mem(tid, addr_ptr, &rewritten).is_err() {
-        return None;
+    if let Err(e) = write_tracee_mem(tid, addr_ptr, &rewritten) {
+        warn!("ptrace failed to rewrite sockaddr for {dst} (tid={tid}): {e}");
+        if let Err(rb_err) = write_tracee_mem(tid, addr_ptr, &orig_bytes) {
+            debug!("failed to roll back partial sockaddr write for tid={tid}: {rb_err}");
+        }
+        return RedirectOutcome::FailedClosed;
     }
 
-    Some(PendingRestore {
+    RedirectOutcome::Redirected(PendingRestore {
         addr_ptr,
         original_bytes: orig_bytes,
     })
@@ -1156,22 +1340,54 @@ fn is_pidfd_unsupported_errno(errno: libc::c_int) -> bool {
     matches!(errno, libc::ENOSYS | libc::EPERM | libc::EACCES)
 }
 
+fn probe_socket_dgram_proc(tgid: libc::pid_t, fd: libc::c_int) -> bool {
+    let Ok(link) = fs::read_link(format!("/proc/{tgid}/fd/{fd}")) else {
+        return false;
+    };
+    let Some(link_str) = link.to_str() else {
+        return false;
+    };
+    let Some(inode_str) = link_str
+        .strip_prefix("socket:[")
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        return false;
+    };
+    if inode_str.is_empty() {
+        return false;
+    }
+
+    for table in ["udp", "udp6"] {
+        let Ok(contents) = fs::read_to_string(format!("/proc/{tgid}/net/{table}")) else {
+            continue;
+        };
+        if contents
+            .lines()
+            .skip(1)
+            .any(|line| line.split_whitespace().nth(9) == Some(inode_str))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn probe_socket_dgram(tid: libc::pid_t, tgid: libc::pid_t, fd: libc::c_int) -> SocketProbeResult {
     // SAFETY: standard Linux syscalls on valid tracee tid/tgid and fd.
     unsafe {
-        let mut pidfd = libc::syscall(libc::SYS_pidfd_open, tid as libc::c_long, 0 as libc::c_long)
-            as libc::c_int;
+        let mut pidfd = libc::syscall(
+            libc::SYS_pidfd_open,
+            tgid as libc::c_long,
+            0 as libc::c_long,
+        ) as libc::c_int;
         if pidfd < 0 {
             let err1 = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
             if is_pidfd_unsupported_errno(err1) {
                 return SocketProbeResult::Unsupported(err1);
             }
-            if tgid != tid {
-                pidfd = libc::syscall(
-                    libc::SYS_pidfd_open,
-                    tgid as libc::c_long,
-                    0 as libc::c_long,
-                ) as libc::c_int;
+            if tid != tgid {
+                pidfd = libc::syscall(libc::SYS_pidfd_open, tid as libc::c_long, 0 as libc::c_long)
+                    as libc::c_int;
                 if pidfd < 0 {
                     let err2 = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
                     if is_pidfd_unsupported_errno(err2) {
@@ -1220,6 +1436,32 @@ fn probe_socket_dgram(tid: libc::pid_t, tgid: libc::pid_t, fd: libc::c_int) -> S
             SocketProbeResult::TransientError
         }
     }
+}
+
+fn normalize_unix_path(sun_path: &str) -> String {
+    let mut collapsed = String::with_capacity(sun_path.len());
+    let mut prev_slash = false;
+    for ch in sun_path.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+                prev_slash = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    if let Some(rest) = collapsed.strip_prefix("/var/run/") {
+        format!("/run/{rest}")
+    } else {
+        collapsed
+    }
+}
+
+fn is_blocked_unix_dns_socket(sun_path: &str) -> bool {
+    let normalized = normalize_unix_path(sun_path);
+    BLOCKED_UNIX_DNS_SOCKETS.contains(&normalized.as_str())
 }
 
 fn parse_unix_sun_path(bytes: &[u8]) -> Option<&str> {
@@ -1515,6 +1757,7 @@ mod tests {
             fake_ips,
             Duration::from_millis(60),
             Duration::from_millis(25),
+            Duration::ZERO,
             2,
         );
 
@@ -1538,5 +1781,63 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(160)).await;
         assert_eq!(registry.tcp_map.lock().len(), 0);
         assert_eq!(registry.udp_map.lock().len(), 0);
+    }
+
+    #[test]
+    fn blocks_normalized_var_run_double_slash_and_nscd_unix_sockets() {
+        let blocked_variants = [
+            "/var/run/nscd/socket",
+            "/run/nscd/socket",
+            "//var//run//nscd//socket",
+            "/var/run/systemd/resolve/io.systemd.Resolve",
+            "//run//systemd//resolve//io.systemd.Resolve.Monitor",
+            "/var/run/avahi-daemon/socket",
+            "//dev//socket//dnsproxyd",
+        ];
+        for path in blocked_variants {
+            let buf = build_unix_sockaddr(path.as_bytes(), true);
+            let sun_path = parse_unix_sun_path(&buf).expect("parse unix path");
+            assert!(
+                is_blocked_unix_dns_socket(sun_path),
+                "path {path} must be blocked"
+            );
+        }
+
+        for allowed in [
+            "/var/run/docker.sock",
+            "/run//user/1000/bus",
+            "/tmp/nscd/socket",
+        ] {
+            assert!(
+                !is_blocked_unix_dns_socket(allowed),
+                "non-DNS path {allowed} must not be blocked"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_registry_respects_5s_eviction_grace_window() {
+        let chain = ProxyChain::new(Config::default(), Stats::new());
+        let fake_ips = FakeIpTable::new(Ipv4Addr::new(198, 18, 0, 0));
+        let registry = BridgeRegistry::with_limits(
+            Handle::current(),
+            chain,
+            fake_ips,
+            BRIDGE_IDLE_TTL,
+            BRIDGE_SWEEP_INTERVAL,
+            BRIDGE_EVICT_GRACE,
+            2,
+        );
+
+        let dst1: SocketAddr = "1.1.1.1:443".parse().expect("dst1");
+        let dst2: SocketAddr = "8.8.8.8:443".parse().expect("dst2");
+        let dst3: SocketAddr = "9.9.9.9:443".parse().expect("dst3");
+
+        let _ = registry.get_or_spawn_tcp(dst1, false).expect("spawn tcp 1");
+        let _ = registry.get_or_spawn_tcp(dst2, false).expect("spawn tcp 2");
+        // Both dst1 and dst2 were touched within the 5s grace window, so inserting dst3
+        // must NOT evict them.
+        let _ = registry.get_or_spawn_tcp(dst3, false).expect("spawn tcp 3");
+        assert_eq!(registry.tcp_map.lock().len(), 3);
     }
 }
