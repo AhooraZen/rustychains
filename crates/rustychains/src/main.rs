@@ -106,8 +106,24 @@ fn load_and_merge_config(cli: &Cli) -> Result<(Config, Option<PathBuf>)> {
     if let Some(up) = &cli.upstream_dns {
         cfg.upstream_dns = up.clone();
     }
-    if !cli.no_local_bypass {
+    if !cli.no_local_bypass && !cfg.no_local_bypass {
         cfg.bypass.add_default_local_cidrs();
+    }
+    if let Some(dt) = cli.dead_threshold {
+        cfg.dead_threshold = dt;
+    }
+    if let Some(dc) = cli.dead_cooldown_secs {
+        cfg.dead_cooldown = Duration::from_secs(dc);
+    }
+    if let Some(octet) = cli.fake_ip_subnet
+        && !(224..=239).contains(&octet)
+        && octet != 0
+        && octet != 127
+    {
+        cfg.fake_ip_prefix_v4 = std::net::Ipv4Addr::new(octet, 18, 0, 0);
+    }
+    if cli.block_udp {
+        cfg.block_udp = true;
     }
     for cidr in &cli.bypass {
         cfg.bypass.add_cidr(Cidr::parse(cidr)?);
@@ -165,15 +181,52 @@ fn run_check_config(cli: &Cli) -> ExitCode {
         Ok((cfg, loaded_path, resolved_engine))
     }) {
         Ok((cfg, loaded_path, resolved_engine)) => {
+            let probes = if cli.probe {
+                let stats = Stats::new();
+                let chain = ProxyChain::new(cfg.clone(), stats);
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => Some(rt.block_on(chain.probe_hops())),
+                    Err(e) => {
+                        eprintln!(
+                            "{}",
+                            Palette::stderr().error(&format!("probe runtime failed: {e}"))
+                        );
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                None
+            };
+            let all_ok = probes
+                .as_ref()
+                .map(|ps| ps.iter().all(|p| p.ok))
+                .unwrap_or(true);
             if cli.json {
                 println!(
                     "{}",
-                    format_check_config_json(&cfg, loaded_path.as_deref(), Some(resolved_engine))
+                    format_check_config_json(
+                        &cfg,
+                        loaded_path.as_deref(),
+                        Some(resolved_engine),
+                        probes.as_deref(),
+                    )
                 );
             } else {
-                print_check_config_text(&cfg, loaded_path.as_deref(), Some(resolved_engine));
+                print_check_config_text(
+                    &cfg,
+                    loaded_path.as_deref(),
+                    Some(resolved_engine),
+                    probes.as_deref(),
+                );
             }
-            ExitCode::from(0)
+            if all_ok {
+                ExitCode::from(0)
+            } else {
+                ExitCode::from(1)
+            }
         }
         Err(err) => {
             if cli.json {
@@ -193,6 +246,7 @@ fn format_check_config_json(
     cfg: &Config,
     loaded_path: Option<&Path>,
     resolved_engine: Option<SelectedEngine>,
+    probes: Option<&[rustychains::proxy::chain::HopProbeResult]>,
 ) -> String {
     let config_file = match loaded_path {
         Some(p) => quote_json(&p.display().to_string()),
@@ -215,6 +269,28 @@ fn format_check_config_json(
         .iter()
         .map(|h| quote_json(&h.display_addr()))
         .collect();
+    let probes_field = match probes {
+        Some(ps) => {
+            let items: Vec<String> = ps
+                .iter()
+                .map(|r| {
+                    let err_json = match &r.error {
+                        Some(e) => quote_json(e),
+                        None => "null".to_string(),
+                    };
+                    format!(
+                        "{{\"index\":{},\"addr\":{},\"ok\":{},\"latency_ms\":{},\"error\":{err_json}}}",
+                        r.index,
+                        quote_json(&r.addr),
+                        r.ok,
+                        r.latency_ms
+                    )
+                })
+                .collect();
+            format!(",\"probes\":[{}]", items.join(","))
+        }
+        None => String::new(),
+    };
 
     format!(
         "{{\
@@ -231,7 +307,7 @@ fn format_check_config_json(
 \"quiet\":{},\
 \"insecure_tls\":{},\
 \"ca_cert\":{ca_cert},\
-\"proxies\":[{}]\
+\"proxies\":[{}]{probes_field}\
 }}",
         quote_json(cfg.mode.as_str()),
         quote_json(cfg.engine.as_str()),
@@ -249,6 +325,7 @@ fn print_check_config_text(
     cfg: &Config,
     loaded_path: Option<&Path>,
     resolved_engine: Option<SelectedEngine>,
+    probes: Option<&[rustychains::proxy::chain::HopProbeResult]>,
 ) {
     let p = Palette::stdout();
     println!("{}", p.step("Configuration valid"));
@@ -360,12 +437,24 @@ fn print_check_config_text(
         ))
     );
     for (idx, hop) in cfg.proxies.iter().enumerate() {
+        let probe_suffix = probes.and_then(|ps| ps.get(idx)).map(|r| {
+            if r.ok {
+                format!(" {} ({}ms)", p.green("[OK]"), r.latency_ms)
+            } else {
+                format!(
+                    " {} ({})",
+                    p.red("[FAIL]"),
+                    r.error.as_deref().unwrap_or("unreachable")
+                )
+            }
+        });
         println!(
             "{}",
             p.item(&format!(
-                "{}. {}",
+                "{}. {}{}",
                 p.dim(&(idx + 1).to_string()),
-                p.green(&hop.display_addr())
+                p.green(&hop.display_addr()),
+                probe_suffix.as_deref().unwrap_or("")
             ))
         );
     }
@@ -491,7 +580,8 @@ mod tests {
         ])
         .expect("parse cli");
         let (cfg, loaded) = load_and_merge_config(&cli).expect("valid config");
-        let json = format_check_config_json(&cfg, loaded.as_deref(), Some(SelectedEngine::Netns));
+        let json =
+            format_check_config_json(&cfg, loaded.as_deref(), Some(SelectedEngine::Netns), None);
         assert!(json.starts_with('{') && json.ends_with('}'));
         assert!(json.contains("\"valid\":true"));
         assert!(json.contains("\"proxies\":[\"socks5://127.0.0.1:1080\"]"));

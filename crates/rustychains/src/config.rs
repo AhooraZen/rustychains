@@ -461,6 +461,8 @@ pub struct Config {
     pub ca_cert: Option<PathBuf>,
     pub dead_threshold: u32,
     pub dead_cooldown: Duration,
+    pub no_local_bypass: bool,
+    pub block_udp: bool,
 }
 
 impl Default for Config {
@@ -483,6 +485,8 @@ impl Default for Config {
             ca_cert: None,
             dead_threshold: 3,
             dead_cooldown: Duration::from_secs(30),
+            no_local_bypass: false,
+            block_udp: false,
         }
     }
 }
@@ -503,6 +507,9 @@ struct TomlConfig {
     ca_cert: Option<PathBuf>,
     dead_threshold: Option<u32>,
     dead_cooldown_secs: Option<u64>,
+    no_local_bypass: Option<bool>,
+    fake_ip_subnet: Option<u8>,
+    block_udp: Option<bool>,
     bypass: Option<Vec<String>>,
     bypass_domains: Option<Vec<String>>,
     proxies: Option<Vec<String>>,
@@ -669,6 +676,19 @@ fn parse_toml_config(raw: &str, cfg: &mut Config) -> Result<()> {
     }
     if let Some(dc) = parsed.dead_cooldown_secs {
         cfg.dead_cooldown = Duration::from_secs(dc);
+    }
+    if let Some(nlb) = parsed.no_local_bypass {
+        cfg.no_local_bypass = nlb;
+    }
+    if let Some(octet) = parsed.fake_ip_subnet
+        && !(224..=239).contains(&octet)
+        && octet != 0
+        && octet != 127
+    {
+        cfg.fake_ip_prefix_v4 = Ipv4Addr::new(octet, 18, 0, 0);
+    }
+    if let Some(bu) = parsed.block_udp {
+        cfg.block_udp = bu;
     }
     if let Some(cidrs) = parsed.bypass {
         for c in cidrs {
@@ -1231,5 +1251,37 @@ socks5 [::1] 1080
 
         fs::set_permissions(f.path(), fs::Permissions::from_mode(0o666)).expect("chmod 666");
         assert!(!is_trusted_cwd_config(f.path()));
+    }
+
+    #[test]
+    fn toml_parity_fields_and_example_configs_parse_cleanly() {
+        let mut cfg = Config::default();
+        parse_toml_config(
+            r#"
+no_local_bypass = true
+fake_ip_subnet = 100
+block_udp = true
+proxies = ["socks5://127.0.0.1:1080"]
+"#,
+            &mut cfg,
+        )
+        .expect("parse toml parity");
+        assert!(cfg.no_local_bypass);
+        assert!(cfg.block_udp);
+        assert_eq!(cfg.fake_ip_prefix_v4, Ipv4Addr::new(100, 18, 0, 0));
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("repo root");
+        let mut ex_toml = Config::default();
+        load_config_file(&repo_root.join("examples/rustychains.toml"), &mut ex_toml)
+            .expect("examples/rustychains.toml must parse cleanly");
+        assert!(!ex_toml.proxies.is_empty());
+
+        let mut ex_legacy = Config::default();
+        load_config_file(&repo_root.join("examples/proxychains.conf"), &mut ex_legacy)
+            .expect("examples/proxychains.conf must parse cleanly");
+        assert!(!ex_legacy.proxies.is_empty());
     }
 }

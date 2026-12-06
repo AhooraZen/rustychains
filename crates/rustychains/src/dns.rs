@@ -578,6 +578,98 @@ pub fn parse_upstream_dns(spec: &str) -> Result<TargetAddr> {
     Ok(TargetAddr::Domain(host.to_string(), port))
 }
 
+/// Builds a minimal RFC 1035 DNS query packet for `A` (`want_v6 == false`) or `AAAA` (`want_v6 == true`).
+pub fn build_dns_query(tx_id: u16, host: &str, want_v6: bool) -> Result<Vec<u8>> {
+    validate_domain_name(host)?;
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&tx_id.to_be_bytes());
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT=0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
+    for label in host.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(RustyError::Dns(format!("invalid DNS label in '{host}'")));
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    let qtype = if want_v6 { QTYPE_AAAA } else { QTYPE_A };
+    pkt.extend_from_slice(&qtype.to_be_bytes());
+    pkt.extend_from_slice(&QCLASS_IN.to_be_bytes());
+    Ok(pkt)
+}
+
+/// Parses the first matching `A` or `AAAA` answer record from an RFC 1035 DNS wire response.
+pub fn parse_first_ip_answer(resp: &[u8], want_v6: bool) -> Result<Option<IpAddr>> {
+    if resp.len() < 12 {
+        return Err(RustyError::Dns(
+            "DNS response shorter than 12 bytes".to_string(),
+        ));
+    }
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]);
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]);
+    let mut offset = 12usize;
+    for _ in 0..qdcount {
+        let (_, next) = parse_qname(resp, offset)?;
+        if next + 4 > resp.len() {
+            return Err(RustyError::Dns(
+                "truncated DNS question in response".to_string(),
+            ));
+        }
+        offset = next + 4;
+    }
+    let want_type = if want_v6 { QTYPE_AAAA } else { QTYPE_A };
+    for _ in 0..ancount {
+        let (_, next) = parse_qname(resp, offset)?;
+        if next + 10 > resp.len() {
+            return Err(RustyError::Dns("truncated DNS answer RR".to_string()));
+        }
+        let rtype = u16::from_be_bytes([resp[next], resp[next + 1]]);
+        let rclass = u16::from_be_bytes([resp[next + 2], resp[next + 3]]);
+        let rdlen = usize::from(u16::from_be_bytes([resp[next + 8], resp[next + 9]]));
+        let rdata_start = next + 10;
+        let rdata_end = rdata_start + rdlen;
+        if rdata_end > resp.len() {
+            return Err(RustyError::Dns("truncated DNS RDATA".to_string()));
+        }
+        if rclass == QCLASS_IN && rtype == want_type {
+            if !want_v6 && rdlen == 4 {
+                return Ok(Some(IpAddr::V4(Ipv4Addr::new(
+                    resp[rdata_start],
+                    resp[rdata_start + 1],
+                    resp[rdata_start + 2],
+                    resp[rdata_start + 3],
+                ))));
+            }
+            if want_v6 && rdlen == 16 {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&resp[rdata_start..rdata_end]);
+                return Ok(Some(IpAddr::V6(Ipv6Addr::from(octets))));
+            }
+        }
+        offset = rdata_end;
+    }
+    Ok(None)
+}
+
+/// Resolves a hostname to a real IPv4/IPv6 address through the proxy chain (`DnsMode::Proxy`).
+pub async fn resolve_host_via_proxy(
+    host: &str,
+    want_v6: bool,
+    chain: &Arc<ProxyChain>,
+) -> Result<Option<IpAddr>> {
+    let tx_id: u16 = rand::random();
+    let query = build_dns_query(tx_id, host, want_v6)?;
+    let resp = match forward_dns_over_proxy_tcp(&query, tx_id, chain).await {
+        Ok(r) => r,
+        Err(_) => forward_dns_over_socks5_udp(&query, tx_id, chain).await?,
+    };
+    parse_first_ip_answer(&resp, want_v6)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,5 +809,25 @@ mod tests {
         assert!(parse_upstream_dns("dns.quad9.net:0").is_err());
         assert!(parse_upstream_dns("dns.quad9.net:abc").is_err());
         assert!(parse_upstream_dns("bad host/path:53").is_err());
+    }
+
+    #[test]
+    fn build_query_and_parse_first_ip_answer_v4_and_v6() {
+        let q4 = build_dns_query(0x1234, "example.com", false).expect("q4");
+        let parsed4 = parse_dns_query(&q4).expect("parse q4");
+        let resp4 = build_ip_response(&q4, &parsed4, IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)));
+        assert_eq!(
+            parse_first_ip_answer(&resp4, false).expect("ans4"),
+            Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)))
+        );
+
+        let q6 = build_dns_query(0x5678, "example.com", true).expect("q6");
+        let parsed6 = parse_dns_query(&q6).expect("parse q6");
+        let target_v6: Ipv6Addr = "2606:2800:220:1::1".parse().expect("v6");
+        let resp6 = build_ip_response(&q6, &parsed6, IpAddr::V6(target_v6));
+        assert_eq!(
+            parse_first_ip_answer(&resp6, true).expect("ans6"),
+            Some(IpAddr::V6(target_v6))
+        );
     }
 }

@@ -17,6 +17,9 @@ insecure = false
 
 dead_threshold = 3
 dead_cooldown_secs = 30
+# no_local_bypass = false
+# fake_ip_subnet = 198
+# block_udp = false
 
 # Additional bypass rules (RFC 1918 + loopback are bypassed by default unless --no-local-bypass is passed)
 bypass = ["100.64.0.0/10"]

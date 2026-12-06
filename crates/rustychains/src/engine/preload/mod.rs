@@ -206,6 +206,11 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
         } else {
             cmd.env_remove("RUSTYCHAINS_BRIDGE_PORT_V6");
         }
+        if chain.config().block_udp {
+            cmd.env("RUSTYCHAINS_BLOCK_UDP", "1");
+        } else {
+            cmd.env_remove("RUSTYCHAINS_BLOCK_UDP");
+        }
 
         let mut child = cmd
             .spawn()
@@ -402,6 +407,33 @@ async fn handle_ipc_conn(
         return;
     }
     chain.stats().inc_dns();
+    if chain.config().dns_mode == crate::config::DnsMode::Proxy
+        && !chain.should_bypass(&crate::proxy::TargetAddr::Domain(host.to_string(), 0))
+    {
+        match crate::dns::resolve_host_via_proxy(&host, want_v6, &chain).await {
+            Ok(Some(IpAddr::V4(v4))) => {
+                let mut resp = [0u8; 6];
+                resp[0] = 0;
+                resp[1] = 1;
+                resp[2..6].copy_from_slice(&v4.octets());
+                let _ = stream.write_all(&resp).await;
+                return;
+            }
+            Ok(Some(IpAddr::V6(v6))) => {
+                let mut resp = [0u8; 18];
+                resp[0] = 0;
+                resp[1] = 4;
+                resp[2..18].copy_from_slice(&v6.octets());
+                let _ = stream.write_all(&resp).await;
+                return;
+            }
+            _ => {
+                let _ = stream.write_all(&[1u8, 0u8]).await;
+                return;
+            }
+        }
+    }
+
     chain.stats().inc_dns_fake_ip();
 
     let mut resp = [0u8; 18];

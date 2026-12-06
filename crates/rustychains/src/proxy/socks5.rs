@@ -129,7 +129,11 @@ pub async fn handshake_udp_associate(
     })
 }
 
-async fn authenticate(stream: &mut BoxedStream, hop: &ProxyHop, hop_name: &str) -> Result<()> {
+pub(crate) async fn authenticate(
+    stream: &mut BoxedStream,
+    hop: &ProxyHop,
+    hop_name: &str,
+) -> Result<()> {
     let mut methods = vec![AUTH_NONE];
     if hop.auth.is_some() {
         methods.push(AUTH_USERPASS);

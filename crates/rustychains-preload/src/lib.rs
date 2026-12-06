@@ -272,6 +272,48 @@ fn ipc_path_c() -> Option<&'static CString> {
 }
 
 #[inline]
+fn block_udp_enabled() -> bool {
+    static BLOCK_UDP: OnceLock<bool> = OnceLock::new();
+    *BLOCK_UDP.get_or_init(|| {
+        std::env::var("RUSTYCHAINS_BLOCK_UDP")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+
+fn should_block_dgram_ip(family: libc::c_int, is_loopback: bool, is_unspecified: bool) -> bool {
+    matches!(family, libc::AF_INET | libc::AF_INET6) && !is_loopback && !is_unspecified
+}
+
+fn should_block_dgram_addr(
+    family: libc::c_int,
+    addr: *const libc::sockaddr,
+    addrlen: libc::socklen_t,
+) -> bool {
+    match family {
+        libc::AF_INET => {
+            // SAFETY: caller verified `addr` non-null and `addrlen >= size_of::<sockaddr_in>()`.
+            let sa: libc::sockaddr_in = unsafe { ptr::read_unaligned(addr.cast()) };
+            let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+            should_block_dgram_ip(family, ip.is_loopback(), ip.is_unspecified())
+        }
+        libc::AF_INET6 => {
+            if (addrlen as usize) < mem::size_of::<libc::sockaddr_in6>() {
+                return false;
+            }
+            // SAFETY: `addrlen >= size_of::<sockaddr_in6>()` verified above.
+            let sa: libc::sockaddr_in6 = unsafe { ptr::read_unaligned(addr.cast()) };
+            let ip = Ipv6Addr::from(sa.sin6_addr.s6_addr);
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                should_block_dgram_ip(family, v4.is_loopback(), v4.is_unspecified())
+            } else {
+                should_block_dgram_ip(family, ip.is_loopback(), ip.is_unspecified())
+            }
+        }
+        _ => false,
+    }
+}
+
 fn should_bypass_ip(is_loopback: bool, is_unspecified: bool, port: u16) -> bool {
     (is_loopback && port != 53) || is_unspecified
 }
@@ -343,7 +385,24 @@ pub unsafe extern "C" fn connect(
             &raw mut opt_len,
         )
     };
-    if rc != 0 || sock_type != libc::SOCK_STREAM {
+    if rc != 0 {
+        // SAFETY: getsockopt failed; forward directly to libc `connect`.
+        return unsafe { real_connect(sockfd, addr, addrlen) };
+    }
+    if sock_type == libc::SOCK_DGRAM && block_udp_enabled() {
+        // SAFETY: `addr` is non-null and `addrlen >= size_of::<sockaddr_in>()` covers `sa_family`.
+        let family = unsafe { ptr::read_unaligned(&raw const (*addr).sa_family) as libc::c_int };
+        if should_block_dgram_addr(family, addr, addrlen) {
+            // SAFETY: `errno_ptr()` returns valid thread-local errno storage.
+            unsafe {
+                *errno_ptr() = libc::ENETUNREACH;
+            }
+            return -1;
+        }
+        // SAFETY: loopback/local/non-IP UDP socket forwarded directly to libc `connect`.
+        return unsafe { real_connect(sockfd, addr, addrlen) };
+    }
+    if sock_type != libc::SOCK_STREAM {
         // SAFETY: non-stream socket forwarded directly to libc `connect`.
         return unsafe { real_connect(sockfd, addr, addrlen) };
     }
@@ -997,5 +1056,15 @@ mod tests {
             .as_ref()
             .is_some_and(|set| set.contains(&(ai_ptr as usize)));
         assert!(!still_present);
+    }
+
+    #[test]
+    fn should_block_dgram_ip_blocks_only_non_loopback_ip() {
+        assert!(should_block_dgram_ip(libc::AF_INET, false, false));
+        assert!(should_block_dgram_ip(libc::AF_INET6, false, false));
+        assert!(!should_block_dgram_ip(libc::AF_INET, true, false));
+        assert!(!should_block_dgram_ip(libc::AF_INET6, true, false));
+        assert!(!should_block_dgram_ip(libc::AF_INET, false, true));
+        assert!(!should_block_dgram_ip(libc::AF_UNIX, false, false));
     }
 }

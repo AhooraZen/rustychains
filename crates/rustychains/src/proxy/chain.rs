@@ -41,7 +41,97 @@ pub struct ProxyChain {
     rr_cursor: AtomicUsize,
 }
 
+/// Result of probing a single configured proxy hop via `--check-config --probe`.
+#[derive(Debug, Clone)]
+pub struct HopProbeResult {
+    pub index: usize,
+    pub addr: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub error: Option<String>,
+}
+
 impl ProxyChain {
+    /// Actively probes each configured proxy hop (TCP connect + TLS/SOCKS5 auth check)
+    /// and reports per-hop reachability and latency.
+    pub async fn probe_hops(&self) -> Vec<HopProbeResult> {
+        let mut results = Vec::with_capacity(self.config.proxies.len());
+        for (index, hop) in self.config.proxies.iter().enumerate() {
+            let addr = hop.display_addr();
+            if hop.protocol == ProxyProtocol::Direct {
+                results.push(HopProbeResult {
+                    index,
+                    addr,
+                    ok: true,
+                    latency_ms: 0,
+                    error: None,
+                });
+                continue;
+            }
+            let start = Instant::now();
+            let probe_res: Result<()> = async {
+                let (mut stream, _) = self.connect_first_hop(hop).await?;
+                match hop.protocol {
+                    ProxyProtocol::Socks5 => {
+                        timeout(
+                            self.config.io_timeout,
+                            socks5::authenticate(&mut stream, hop, &addr),
+                        )
+                        .await
+                        .map_err(|_| {
+                            RustyError::Timeout(self.config.io_timeout.as_millis() as u64)
+                        })??;
+                    }
+                    ProxyProtocol::Https => {
+                        let tls_cfg = http::build_tls_config(
+                            hop.insecure_tls || self.config.insecure_tls,
+                            self.config.ca_cert.as_deref(),
+                        )?;
+                        let server_name = rustls::pki_types::ServerName::try_from(hop.host.clone())
+                            .map_err(|_| {
+                                RustyError::Tls(format!("invalid TLS SNI '{}'", hop.host))
+                            })?;
+                        let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+                        timeout(
+                            self.config.io_timeout,
+                            connector.connect(server_name, stream),
+                        )
+                        .await
+                        .map_err(
+                            |_| RustyError::Timeout(self.config.io_timeout.as_millis() as u64),
+                        )?
+                        .map_err(|e| RustyError::Tls(e.to_string()))?;
+                    }
+                    ProxyProtocol::Http
+                    | ProxyProtocol::Socks4
+                    | ProxyProtocol::Socks4a
+                    | ProxyProtocol::Direct => {}
+                }
+                Ok(())
+            }
+            .await;
+
+            let latency_ms = start.elapsed().as_millis() as u64;
+            match probe_res {
+                Ok(()) => results.push(HopProbeResult {
+                    index,
+                    addr,
+                    ok: true,
+                    latency_ms,
+                    error: None,
+                }),
+                Err(e) => results.push(HopProbeResult {
+                    index,
+                    addr,
+                    ok: false,
+                    latency_ms,
+                    error: Some(e.to_string()),
+                }),
+            }
+        }
+        results
+    }
+
     #[must_use]
     pub fn new(config: Config, stats: Arc<Stats>) -> Arc<Self> {
         let health = vec![HopHealth::new(); config.proxies.len()];
@@ -1287,5 +1377,40 @@ mod tests {
                 "mode {mode:?} must not retry duplicate hop0 sequence"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn probe_hops_checks_socks5_auth_and_unreachable_hop() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let ok_addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 16];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(&[0x05, 0x00]).await;
+            }
+        });
+
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dead");
+        let dead_addr = dead_listener.local_addr().expect("dead addr");
+        drop(dead_listener);
+
+        let cfg = Config {
+            connect_timeout: Duration::from_millis(500),
+            io_timeout: Duration::from_millis(500),
+            proxies: vec![
+                ProxyHop::parse_uri(&format!("socks5://{ok_addr}"), false).expect("ok hop"),
+                ProxyHop::parse_uri(&format!("socks5://{dead_addr}"), false).expect("dead hop"),
+            ],
+            ..Config::default()
+        };
+        let chain = ProxyChain::new(cfg, Stats::new());
+        let results = chain.probe_hops().await;
+        srv.await.expect("join");
+
+        assert_eq!(results.len(), 2);
+        assert!(results[0].ok, "first hop should probe OK: {:?}", results[0]);
+        assert!(!results[1].ok, "second hop should fail probe");
+        assert!(results[1].error.is_some());
     }
 }

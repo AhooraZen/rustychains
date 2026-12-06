@@ -79,6 +79,22 @@ pub struct Cli {
     #[arg(long = "io-timeout", value_name = "MS")]
     pub io_timeout_ms: Option<u64>,
 
+    /// Consecutive failures before temporarily marking a proxy hop dead
+    #[arg(long = "dead-threshold", value_name = "N")]
+    pub dead_threshold: Option<u32>,
+
+    /// Cooldown seconds before retrying a dead proxy hop
+    #[arg(long = "dead-cooldown", value_name = "SECS")]
+    pub dead_cooldown_secs: Option<u64>,
+
+    /// First IPv4 octet for Fake-IP pool (e.g. 198 -> 198.18.0.0/15)
+    #[arg(long = "fake-ip-subnet", value_name = "OCTET")]
+    pub fake_ip_subnet: Option<u8>,
+
+    /// Fail-closed guard in preload engine: return ENETUNREACH on non-loopback UDP connect()
+    #[arg(long = "block-udp")]
+    pub block_udp: bool,
+
     /// Probe Linux kernel capabilities and report which engine --engine auto will select
     #[arg(long = "doctor")]
     pub doctor: bool,
@@ -86,6 +102,10 @@ pub struct Cli {
     /// Validate configuration and proxy list, print a summary, and exit
     #[arg(long = "check-config")]
     pub check_config: bool,
+
+    /// With --check-config, actively probe each configured proxy hop for reachability and auth
+    #[arg(long = "probe")]
+    pub probe: bool,
 
     /// Target command and its arguments (flags after the command are passed through untouched without needing `--`)
     #[arg(value_name = "COMMAND", allow_hyphen_values = true)]
