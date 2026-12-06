@@ -1,0 +1,220 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.4.0)'
+        required: false
+        default: 'v0.4.0'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build Linux binaries & Debian packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          TAG="${TAG:-v0.4.0}"
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install aarch64 cross-toolchain and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dpkg-dev \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross \
+            qemu-user
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux
+
+      - name: Build x86_64-unknown-linux-gnu release binary
+        run: ./scripts/build-release.sh --target x86_64-unknown-linux-gnu --out-dir dist
+
+      - name: Build aarch64-unknown-linux-gnu release binary
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: ./scripts/build-release.sh --target aarch64-unknown-linux-gnu --out-dir dist
+
+      - name: Build Debian .deb packages (amd64 & arm64)
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          ./packaging/deb/build-deb.sh \
+            --binary dist/rustychains-x86_64-unknown-linux-gnu \
+            --arch amd64 \
+            --version "$VERSION" \
+            --out-dir dist
+          ./packaging/deb/build-deb.sh \
+            --binary dist/rustychains-aarch64-unknown-linux-gnu \
+            --arch arm64 \
+            --version "$VERSION" \
+            --out-dir dist
+
+      - name: Test extracted amd64.deb package
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          DEB="dist/rustychains_${VERSION}_amd64.deb"
+          dpkg-deb --info "$DEB"
+          dpkg-deb --info "$DEB" conffiles
+          dpkg-deb --contents "$DEB"
+
+          TEST_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TEST_DIR"' EXIT
+          dpkg-deb -x "$DEB" "$TEST_DIR"
+
+          "$TEST_DIR/usr/bin/rustychains" --version
+          "$TEST_DIR/usr/bin/rustychains" --doctor --json
+          "$TEST_DIR/usr/bin/rustychains" -f "$TEST_DIR/etc/rustychains.toml" --check-config
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: |
+            dist/rustychains-x86_64-unknown-linux-gnu
+            dist/rustychains-aarch64-unknown-linux-gnu
+            dist/*.deb
+          if-no-files-found: error
+
+  build-arch-pkg:
+    name: Build Arch Linux .pkg.tar.zst
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies and create builder user
+        run: |
+          pacman -Syu --noconfirm --needed rust git zstd
+          id -u builder >/dev/null 2>&1 || useradd -m -s /bin/bash builder
+
+      - name: Build Arch Linux package with makepkg
+        run: |
+          PKGVER="$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD | head -n 1)"
+          BUILD_DIR="/home/builder/pkgbuild"
+          rm -rf "$BUILD_DIR"
+          mkdir -p "$BUILD_DIR"
+
+          cp packaging/arch/PKGBUILD "$BUILD_DIR/PKGBUILD"
+
+          # Package checked-out source tree into the tarball expected by PKGBUILD
+          tar \
+            --exclude='.git' \
+            --exclude='target' \
+            --exclude='dist' \
+            --transform="s,^\.,rustychains-${PKGVER}," \
+            -czf "$BUILD_DIR/rustychains-${PKGVER}.tar.gz" .
+
+          # Ensure local tarball builds cleanly even before tag tarball is live
+          sed -i \
+            -e 's|^source=.*|source=("$pkgname-$pkgver.tar.gz")|' \
+            -e "s|^sha256sums=.*|sha256sums=('SKIP')|" \
+            "$BUILD_DIR/PKGBUILD"
+
+          chown -R builder:builder "$BUILD_DIR"
+          su - builder -c "cd '$BUILD_DIR' && makepkg -f --noconfirm"
+
+          mkdir -p dist
+          cp "$BUILD_DIR"/rustychains-*.pkg.tar.zst dist/
+
+      - name: Verify Arch Linux package
+        run: |
+          PKG="$(ls dist/rustychains-*.pkg.tar.zst | head -n 1)"
+          echo "Verifying $PKG"
+          pacman -Qp "$PKG"
+          tar -I zstd -tf "$PKG"
+
+      - name: Upload Arch Linux package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arch-artifacts
+          path: dist/rustychains-*.pkg.tar.zst
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - build-linux
+      - build-arch-pkg
+    steps:
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          TAG="${TAG:-v0.4.0}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS
+        working-directory: release-assets
+        run: |
+          rm -f SHA256SUMS
+          sha256sum \
+            rustychains-x86_64-unknown-linux-gnu \
+            rustychains-aarch64-unknown-linux-gnu \
+            *.deb \
+            *.pkg.tar.zst > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create or update GitHub Release and upload assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "RustyChains ${TAG}" \
+              --generate-notes
+          fi
+          gh release upload "$TAG" \
+            release-assets/rustychains-x86_64-unknown-linux-gnu \
+            release-assets/rustychains-aarch64-unknown-linux-gnu \
+            release-assets/*.deb \
+            release-assets/*.pkg.tar.zst \
+            release-assets/SHA256SUMS \
+            --clobber

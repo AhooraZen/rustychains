@@ -1,33 +1,39 @@
+# Maintainer: AhooraZen <AhooraZen@users.noreply.github.com>
+
 pkgname=rustychains
 pkgver=0.4.0
 pkgrel=1
-pkgdesc="Next-generation, zero-leak Linux/Android proxychainer with hybrid netns/ptrace/preload engines"
+pkgdesc='Modern Rust successor to proxychains-ng with netns, ptrace+seccomp, and preload engines'
 arch=('x86_64' 'aarch64')
-url="https://github.com/OWNER/rustychains"
+url='https://github.com/AhooraZen/rustychains'
 license=('BSD-3-Clause')
-depends=('glibc' 'libgcc')
+depends=('gcc-libs' 'glibc')
 makedepends=('cargo')
+backup=('etc/rustychains.toml')
 options=('!lto')
-source=("$pkgname-$pkgver.tar.gz")
-sha256sums=('SKIP')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('786ba6f4da6731add87755de9c3aca218f4325957ec8bf11b6c8e0a94d8d4c77')
 
 prepare() {
   cd "$pkgname-$pkgver"
+  unset CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
+  unset CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER
+  unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER
+  unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER
   export RUSTUP_TOOLCHAIN=stable
-  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
   cd "$pkgname-$pkgver"
+  unset CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
+  unset CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER
+  unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER
+  unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   local _host
-  _host="$(rustc -vV | sed -n 's/^host: //p')"
-
-  if [[ "$(uname -m)" == "aarch64" ]]; then
-    unset CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
-    unset CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER
-  fi
+  _host="$(rustc -vV | sed -n 's/host: //p')"
 
   cargo build --frozen --release --target "$_host" -p rustychains-preload
   export RUSTYCHAINS_PRELOAD_SO="$PWD/target/$_host/release/librustychains_preload.so"
@@ -36,27 +42,26 @@ build() {
 
 check() {
   cd "$pkgname-$pkgver"
+  unset CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
+  unset CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER
+  unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER
+  unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   local _host
-  _host="$(rustc -vV | sed -n 's/^host: //p')"
-
-  if [[ "$(uname -m)" == "aarch64" ]]; then
-    unset CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
-    unset CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER
-  fi
+  _host="$(rustc -vV | sed -n 's/host: //p')"
 
   export RUSTYCHAINS_PRELOAD_SO="$PWD/target/$_host/release/librustychains_preload.so"
-  cargo test --frozen --target "$_host" --lib
+  cargo test --frozen --workspace --lib
 }
 
 package() {
   cd "$pkgname-$pkgver"
   local _host
-  _host="$(rustc -vV | sed -n 's/^host: //p')"
+  _host="$(rustc -vV | sed -n 's/host: //p')"
 
   install -Dm755 "target/$_host/release/rustychains" "$pkgdir/usr/bin/rustychains"
-  for f in LICENSE LICENSE-MIT LICENSE-APACHE; do
-    [[ -f "$f" ]] && install -Dm644 "$f" "$pkgdir/usr/share/licenses/$pkgname/$f"
-  done
+  install -Dm644 examples/rustychains.toml "$pkgdir/etc/rustychains.toml"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

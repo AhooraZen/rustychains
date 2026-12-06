@@ -1,0 +1,17 @@
+pkgbase = rustychains
+	pkgdesc = Modern Rust successor to proxychains-ng with netns, ptrace+seccomp, and preload engines
+	pkgver = 0.4.0
+	pkgrel = 1
+	url = https://github.com/AhooraZen/rustychains
+	arch = x86_64
+	arch = aarch64
+	license = BSD-3-Clause
+	makedepends = cargo
+	depends = gcc-libs
+	depends = glibc
+	options = !lto
+	backup = etc/rustychains.toml
+	source = rustychains-0.4.0.tar.gz::https://github.com/AhooraZen/rustychains/archive/refs/tags/v0.4.0.tar.gz
+	sha256sums = 786ba6f4da6731add87755de9c3aca218f4325957ec8bf11b6c8e0a94d8d4c77
+
+pkgname = rustychains
