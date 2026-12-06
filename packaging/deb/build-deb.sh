@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)"
-VERSION="${VERSION:-0.4.0}"
+[[ -n "$VERSION" ]] || { echo "Error: failed to parse version from $ROOT_DIR/Cargo.toml" >&2; exit 1; }
 BINARY=""
 ARCH=""
 OUT_DIR="$ROOT_DIR/dist"
@@ -41,6 +41,18 @@ case "$ARCH" in
   *) echo "Error: --arch must be 'amd64' or 'arm64' (got '${ARCH:-<empty>}')" >&2; usage ;;
 esac
 
+if command -v readelf >/dev/null 2>&1; then
+  ELF_MACHINE="$(readelf -h "$BINARY" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p')"
+  case "$ARCH" in
+    amd64) EXPECTED_MACHINE="X86-64" ;;
+    arm64) EXPECTED_MACHINE="AArch64" ;;
+  esac
+  if [[ "$ELF_MACHINE" != *"$EXPECTED_MACHINE"* ]]; then
+    echo "Error: binary ELF Machine '$ELF_MACHINE' does not match --arch '$ARCH' (expected '$EXPECTED_MACHINE')" >&2
+    exit 1
+  fi
+fi
+
 command -v dpkg-deb >/dev/null 2>&1 || { echo "Error: dpkg-deb not found in PATH" >&2; exit 1; }
 
 CONFIG_SRC="$ROOT_DIR/examples/rustychains.toml"
@@ -61,7 +73,7 @@ if [[ -z "${SOURCE_DATE_EPOCH:-}" ]]; then
 fi
 export SOURCE_DATE_EPOCH
 
-TMP_BASE="${TMPDIR:-$HOME/.tmp}"
+TMP_BASE="${TMPDIR:-/tmp}"
 mkdir -p "$TMP_BASE"
 WORK_DIR="$(mktemp -d "$TMP_BASE/rustychains-deb.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT

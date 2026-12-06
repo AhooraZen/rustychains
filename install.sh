@@ -122,6 +122,12 @@ if [[ -z "$VERSION" ]]; then
   [[ -n "$VERSION" ]] || die "could not parse tag_name from GitHub API"
 fi
 
+# Normalize leading 'v' and validate semver
+VERSION="v${VERSION#v}"
+if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+  die "invalid version tag: '$VERSION' (expected vX.Y.Z)"
+fi
+
 VER_NUM="${VERSION#v}"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
@@ -154,27 +160,36 @@ fi
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 # Make temp dir world-traversable so apt's _apt sandbox user never hits Permission Denied
-chmod 0755 "$TMP_DIR"
+if [[ "$METHOD" == "deb" ]]; then
+  chmod 0755 "$TMP_DIR"
+fi
 
 msg "Installing rustychains ${VERSION} (${ARCH}, method: ${METHOD})"
 msg2 "Downloading ${ASSET}..."
 fetch "${BASE_URL}/${ASSET}" "${TMP_DIR}/${ASSET}" || die "download failed: ${BASE_URL}/${ASSET}"
 chmod 0644 "${TMP_DIR}/${ASSET}"
 
-# Verify SHA-256 checksum
+# Verify SHA-256 checksum (fail closed)
 if command -v sha256sum >/dev/null 2>&1; then
-  msg2 "Verifying SHA-256 checksum..."
-  fetch "${BASE_URL}/SHA256SUMS" "${TMP_DIR}/SHA256SUMS" || die "failed to download SHA256SUMS"
-  EXPECTED="$(awk -v f="$ASSET" '$2 == f || $2 == ("*" f) { print $1; exit }' "${TMP_DIR}/SHA256SUMS")"
-  [[ -n "$EXPECTED" ]] || die "no checksum entry for ${ASSET} in SHA256SUMS"
-  ACTUAL="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
-  if [[ "$ACTUAL" != "$EXPECTED" ]]; then
-    die "checksum mismatch for ${ASSET} (expected ${EXPECTED}, got ${ACTUAL})"
-  fi
-  msg2 "Checksum OK (${ACTUAL:0:12}...)"
+  SHA_CMD=(sha256sum)
+elif command -v shasum >/dev/null 2>&1; then
+  SHA_CMD=(shasum -a 256)
 else
-  warning "sha256sum not found; skipping checksum verification"
+  die "neither sha256sum nor shasum found; cannot verify SHA-256 checksum"
 fi
+
+msg2 "Verifying SHA-256 checksum..."
+fetch "${BASE_URL}/SHA256SUMS" "${TMP_DIR}/SHA256SUMS" || die "failed to download SHA256SUMS"
+EXPECTED="$(ASSET="$ASSET" awk 'BEGIN { f = ENVIRON["ASSET"] } $2 == f || $2 == ("*" f) { print $1; exit }' "${TMP_DIR}/SHA256SUMS")"
+[[ -n "$EXPECTED" ]] || die "no checksum entry for ${ASSET} in SHA256SUMS"
+if [[ ! "$EXPECTED" =~ ^[0-9a-fA-F]{64}$ ]]; then
+  die "invalid SHA-256 checksum format for ${ASSET}: ${EXPECTED}"
+fi
+ACTUAL="$("${SHA_CMD[@]}" "${TMP_DIR}/${ASSET}" | awk '{ print $1 }')"
+if [[ "${ACTUAL,,}" != "${EXPECTED,,}" ]]; then
+  die "checksum mismatch for ${ASSET} (expected ${EXPECTED}, got ${ACTUAL})"
+fi
+msg2 "Checksum OK (${ACTUAL:0:12}...)"
 
 # Install
 case "$METHOD" in

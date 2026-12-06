@@ -7,7 +7,7 @@ HOST_TARGET="$(rustc -vV | sed -n 's/^host: //p')"
 TARGET="$HOST_TARGET"
 OUT_DIR=""
 VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)"
-VERSION="${VERSION:-0.4.0}"
+[[ -n "$VERSION" ]] || { echo "Error: failed to parse version from $ROOT_DIR/Cargo.toml" >&2; exit 1; }
 
 usage() {
   echo "Usage: $0 [--target <x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-linux-android>] [--out-dir <dir>]" >&2

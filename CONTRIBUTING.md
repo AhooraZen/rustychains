@@ -13,8 +13,8 @@ cargo test --workspace
 # Build single-file release binary with embedded preload cdylib
 ./scripts/build-release.sh --out-dir dist
 
-# Run full black-box E2E test suite
-RUSTYCHAINS_BIN=dist/rustychains-x86_64-unknown-linux-gnu python3 tests/e2e_blackbox.py
+# Run full black-box E2E test suite (requires Python 3, curl, and unprivileged user namespaces)
+RUSTYCHAINS_BIN="dist/rustychains-$(rustc -vV | sed -n 's/^host: //p')" python3 tests/e2e_blackbox.py
 ```
 
 ## Pull Request Checklist
