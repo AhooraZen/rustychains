@@ -1,10 +1,11 @@
 use crate::config::{ChainMode, DnsMode, EngineKind};
+use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 
 /// RustyChains — next-generation, zero-leak Linux proxychainer with hybrid netns/ptrace/preload engines.
 #[derive(Debug, Parser)]
-#[command(name = "rustychains", version, about, trailing_var_arg = true)]
+#[command(name = "rustychains", version, about, trailing_var_arg = true, styles = cli_styles())]
 pub struct Cli {
     /// Proxy URI to chain (repeatable, e.g. -p socks5://127.0.0.1:1080 -p http://user:pass@10.0.0.2:8080)
     #[arg(short = 'p', long = "proxy", value_name = "URI")]
@@ -144,6 +145,17 @@ impl From<CliDnsMode> for DnsMode {
             CliDnsMode::Proxy => Self::Proxy,
         }
     }
+}
+
+fn cli_styles() -> Styles {
+    Styles::styled()
+        .header(AnsiColor::Blue.on_default() | Effects::BOLD)
+        .usage(AnsiColor::Green.on_default() | Effects::BOLD)
+        .literal(AnsiColor::Green.on_default() | Effects::BOLD)
+        .placeholder(AnsiColor::Cyan.on_default())
+        .error(AnsiColor::Red.on_default() | Effects::BOLD)
+        .valid(AnsiColor::Green.on_default() | Effects::BOLD)
+        .invalid(AnsiColor::Yellow.on_default() | Effects::BOLD)
 }
 
 #[cfg(test)]

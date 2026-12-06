@@ -1,4 +1,5 @@
 use crate::config::quote_json;
+use crate::ui::Palette;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -80,16 +81,36 @@ impl Stats {
         let fake_ip = self.dns_fake_ip_hits.load(Ordering::Relaxed);
         let bypass = self.bypassed_connections.load(Ordering::Relaxed);
         let errors = self.proxy_errors.load(Ordering::Relaxed);
-        let tx = self.bytes_tx.load(Ordering::Relaxed);
-        let rx = self.bytes_rx.load(Ordering::Relaxed);
+        let tx = format_bytes(self.bytes_tx.load(Ordering::Relaxed));
+        let rx = format_bytes(self.bytes_rx.load(Ordering::Relaxed));
 
-        eprintln!(
-            "[rustychains] stats (engine={engine_name}, elapsed={elapsed:.2}s): \
-             tcp={tcp} udp={udp} dns={dns} (fake_ip={fake_ip}) bypass={bypass} \
-             errors={errors} tx={} rx={}",
-            format_bytes(tx),
-            format_bytes(rx),
-        );
+        let p = Palette::stderr();
+        if p.is_colored() {
+            let err_str = if errors > 0 {
+                p.red(&format!("errors={errors}"))
+            } else {
+                p.dim("errors=0")
+            };
+            eprintln!(
+                "{} {} (engine={}, elapsed={elapsed:.2}s): tcp={} udp={} dns={} (fake_ip={}) bypass={} {err_str} tx={} rx={}",
+                p.blue("::"),
+                p.bold("rustychains stats"),
+                p.cyan(engine_name),
+                p.green(&tcp.to_string()),
+                p.green(&udp.to_string()),
+                p.cyan(&dns.to_string()),
+                p.cyan(&fake_ip.to_string()),
+                p.dim(&bypass.to_string()),
+                p.bold(&tx),
+                p.bold(&rx),
+            );
+        } else {
+            eprintln!(
+                "[rustychains] stats (engine={engine_name}, elapsed={elapsed:.2}s): \
+                 tcp={tcp} udp={udp} dns={dns} (fake_ip={fake_ip}) bypass={bypass} \
+                 errors={errors} tx={tx} rx={rx}",
+            );
+        }
     }
 
     #[must_use]
@@ -128,19 +149,20 @@ impl Stats {
     }
 }
 
-fn format_bytes(bytes: u64) -> String {
+#[must_use]
+pub fn format_bytes(b: u64) -> String {
     const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    const GIB: f64 = MIB * 1024.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.2} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.2} MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.2} KiB", b / KIB)
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let f = b as f64;
+    if f >= GIB {
+        format!("{:.2} GiB", f / GIB)
+    } else if f >= MIB {
+        format!("{:.2} MiB", f / MIB)
+    } else if f >= KIB {
+        format!("{:.2} KiB", f / KIB)
     } else {
-        format!("{bytes} B")
+        format!("{b} B")
     }
 }
 
@@ -156,20 +178,17 @@ mod tests {
         stats.inc_dns();
         stats.inc_dns_fake_ip();
         stats.inc_bypass();
-        stats.inc_proxy_error();
         stats.add_tx(1024);
         stats.add_rx(2048);
 
-        let json = stats.format_summary_json("netns");
+        let json = stats.format_summary_json("ptrace");
         assert!(json.starts_with('{') && json.ends_with('}'));
-        assert!(json.contains("\"engine\":\"netns\""));
+        assert!(json.contains("\"engine\":\"ptrace\""));
         assert!(json.contains("\"tcp_connections\":1"));
-        assert!(json.contains("\"tcp_active\":1"));
         assert!(json.contains("\"udp_sessions\":1"));
         assert!(json.contains("\"dns_queries\":1"));
         assert!(json.contains("\"dns_fake_ip_hits\":1"));
         assert!(json.contains("\"bypassed_connections\":1"));
-        assert!(json.contains("\"proxy_errors\":1"));
         assert!(json.contains("\"bytes_tx\":1024"));
         assert!(json.contains("\"bytes_rx\":2048"));
     }

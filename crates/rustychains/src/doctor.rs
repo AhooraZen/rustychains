@@ -2,6 +2,7 @@ use crate::config::{is_termux, quote_json};
 use crate::engine::netns::namespace::probe_netns_available;
 use crate::engine::preload::probe_preload_available;
 use crate::engine::ptrace::seccomp::probe_ptrace_available;
+use crate::ui::Palette;
 use std::fs;
 use std::path::Path;
 
@@ -167,44 +168,114 @@ impl DoctorReport {
     }
 
     fn print_text(&self) {
-        println!("RustyChains Environment Doctor");
-        println!("==============================");
-        println!(
-            "Kernel       : Linux {} (uid={}, gid={})",
-            self.kernel, self.uid, self.gid
-        );
-        println!("Arch         : {}", self.arch);
-        println!("Environment  : {}", self.env_label);
-        println!("TUN device   : {}", self.tun_status);
-        println!("ptrace_scope : {}", self.yama);
+        let p = Palette::stdout();
+        let ver = env!("CARGO_PKG_VERSION");
 
         println!(
-            "\nEngine 1 (netns)   : [{}] {}",
-            if self.netns_ok { "OK" } else { "UNAVAILABLE" },
-            self.netns_msg
+            "{}",
+            p.section(&format!("rustychains {ver} — environment doctor"))
         );
         println!(
-            "Engine 2 (ptrace)  : [{}] {}",
-            if self.ptrace_ok { "OK" } else { "UNAVAILABLE" },
-            self.ptrace_msg
+            "{}",
+            p.item(&format!(
+                "{} Linux {} {}",
+                p.dim("Kernel      :"),
+                p.bold(&self.kernel),
+                p.dim(&format!("(uid={}, gid={})", self.uid, self.gid))
+            ))
         );
         println!(
-            "Engine 3 (preload) : [{}] {}",
-            if self.preload_ok { "OK" } else { "UNAVAILABLE" },
-            self.preload_msg
+            "{}",
+            p.item(&format!("{} {}", p.dim("Arch        :"), p.cyan(self.arch)))
+        );
+        println!(
+            "{}",
+            p.item(&format!("{} {}", p.dim("Environment :"), self.env_label))
+        );
+        println!(
+            "{}",
+            p.item(&format!(
+                "{} {}",
+                p.dim("TUN device  :"),
+                if self.dev_net_tun || self.dev_tun {
+                    p.green(self.tun_status)
+                } else {
+                    p.yellow(self.tun_status)
+                }
+            ))
+        );
+        println!(
+            "{}",
+            p.item(&format!("{} {}", p.dim("ptrace_scope:"), self.yama))
         );
 
-        println!("\n--engine auto will select: {}", self.auto_reason);
+        println!("\n{}", p.section("Checking interception engines..."));
+        let engines = [
+            (
+                "Engine 1 (netns)  ",
+                "netns",
+                self.netns_ok,
+                &self.netns_msg,
+            ),
+            (
+                "Engine 2 (ptrace) ",
+                "ptrace",
+                self.ptrace_ok,
+                &self.ptrace_msg,
+            ),
+            (
+                "Engine 3 (preload)",
+                "preload",
+                self.preload_ok,
+                &self.preload_msg,
+            ),
+        ];
+        for (label, id, ok, msg) in engines {
+            let tag = if self.auto_selected == Some(id) {
+                format!(" {}", p.cyan("★ auto"))
+            } else {
+                String::new()
+            };
+            println!(
+                "{}",
+                p.item(&format!(
+                    "{} {} {}{tag}",
+                    p.bold(label),
+                    p.status_badge(ok),
+                    if ok { msg.clone() } else { p.dim(msg) }
+                ))
+            );
+        }
+
+        println!();
+        if self.auto_selected.is_some() {
+            println!(
+                "{}",
+                p.step(&format!(
+                    "--engine auto will select: {}",
+                    p.cyan(self.auto_reason)
+                ))
+            );
+        } else {
+            println!(
+                "{}",
+                p.error("no interception engine available on this host")
+            );
+        }
 
         if self.is_android && self.uid != 0 {
             println!(
-                "Note (Termux/Android): non-rooted Android disables CLONE_NEWUSER and /dev/tun; \
-                 `preload` handles Bionic DNS/TCP seamlessly, and `-e ptrace` works for static Go/Rust binaries."
+                "{}",
+                p.dim(
+                    "Note (Termux/Android): non-rooted Android disables CLONE_NEWUSER and /dev/tun;                      `preload` handles Bionic DNS/TCP, and `-e ptrace` works for static Go/Rust binaries."
+                )
             );
         } else if !self.is_android && !self.netns_ok {
             println!(
-                "Hint (Linux/Arch): for `netns`, verify `/dev/net/tun` exists (`modprobe tun`) \
-                 and `sysctl kernel.unprivileged_userns_clone=1` (e.g. on linux-hardened)."
+                "{}",
+                p.dim(
+                    "Hint (Linux/Arch): for `netns`, verify `/dev/net/tun` exists (`modprobe tun`)                      and `sysctl kernel.unprivileged_userns_clone=1`."
+                )
             );
         }
     }

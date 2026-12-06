@@ -8,6 +8,7 @@ use rustychains::engine::{SelectedEngine, run_engine, select_engine};
 use rustychains::error::{Result, RustyError};
 use rustychains::proxy::chain::ProxyChain;
 use rustychains::stats::Stats;
+use rustychains::ui::Palette;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -29,7 +30,7 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(code) => ExitCode::from((code & 0xFF) as u8),
         Err(err) => {
-            eprintln!("[rustychains] error: {err}");
+            eprintln!("{}", Palette::stderr().error(&err.to_string()));
             ExitCode::from(1)
         }
     }
@@ -144,7 +145,7 @@ fn run_check_config(cli: &Cli) -> ExitCode {
                     quote_json(&err.to_string())
                 );
             } else {
-                eprintln!("[rustychains] config error: {err}");
+                eprintln!("{}", Palette::stderr().error(&format!("config: {err}")));
             }
             ExitCode::from(1)
         }
@@ -212,48 +213,124 @@ fn print_check_config_text(
     loaded_path: Option<&Path>,
     resolved_engine: Option<SelectedEngine>,
 ) {
-    println!("Configuration valid");
+    let p = Palette::stdout();
+    println!("{}", p.step("Configuration valid"));
     match loaded_path {
-        Some(p) => println!("Config file  : {}", p.display()),
-        None => println!("Config file  : (none, CLI flags only)"),
+        Some(path) => println!(
+            "{}",
+            p.item(&format!(
+                "{} {}",
+                p.dim("Config file :"),
+                p.bold(&path.display().to_string())
+            ))
+        ),
+        None => println!(
+            "{}",
+            p.item(&format!(
+                "{} {}",
+                p.dim("Config file :"),
+                p.dim("(none, CLI flags only)")
+            ))
+        ),
     }
     match cfg.chain_len {
-        Some(n) => println!("Mode         : {} (chain_len={n})", cfg.mode.as_str()),
-        None => println!("Mode         : {}", cfg.mode.as_str()),
+        Some(n) => println!(
+            "{}",
+            p.item(&format!(
+                "{} {} {}",
+                p.dim("Mode        :"),
+                p.cyan(cfg.mode.as_str()),
+                p.dim(&format!("(chain_len={n})"))
+            ))
+        ),
+        None => println!(
+            "{}",
+            p.item(&format!(
+                "{} {}",
+                p.dim("Mode        :"),
+                p.cyan(cfg.mode.as_str())
+            ))
+        ),
     }
     match resolved_engine {
         Some(e) => println!(
-            "Engine       : {} (resolved: {})",
-            cfg.engine.as_str(),
-            e.as_str()
+            "{}",
+            p.item(&format!(
+                "{} {} {}",
+                p.dim("Engine      :"),
+                cfg.engine.as_str(),
+                p.green(&format!("(resolved: {})", e.as_str()))
+            ))
         ),
         None => println!(
-            "Engine       : {} (resolved: unavailable)",
-            cfg.engine.as_str()
+            "{}",
+            p.item(&format!(
+                "{} {} {}",
+                p.dim("Engine      :"),
+                cfg.engine.as_str(),
+                p.yellow("(resolved: unavailable)")
+            ))
         ),
     }
     println!(
-        "DNS mode     : {} (upstream: {})",
-        cfg.dns_mode.as_str(),
-        cfg.upstream_dns
+        "{}",
+        p.item(&format!(
+            "{} {} {}",
+            p.dim("DNS mode    :"),
+            p.cyan(cfg.dns_mode.as_str()),
+            p.dim(&format!("(upstream: {})", cfg.upstream_dns))
+        ))
     );
     println!(
-        "Timeouts     : connect={}ms, io={}ms",
-        cfg.connect_timeout.as_millis(),
-        cfg.io_timeout.as_millis()
+        "{}",
+        p.item(&format!(
+            "{} connect={}ms, io={}ms",
+            p.dim("Timeouts    :"),
+            cfg.connect_timeout.as_millis(),
+            cfg.io_timeout.as_millis()
+        ))
     );
-    println!("Quiet        : {}", cfg.quiet);
+    println!(
+        "{}",
+        p.item(&format!("{} {}", p.dim("Quiet       :"), cfg.quiet))
+    );
     match &cfg.ca_cert {
-        Some(p) => println!(
-            "TLS          : insecure={}, ca_cert={}",
-            cfg.insecure_tls,
-            p.display()
+        Some(path) => println!(
+            "{}",
+            p.item(&format!(
+                "{} insecure={}, ca_cert={}",
+                p.dim("TLS         :"),
+                cfg.insecure_tls,
+                path.display()
+            ))
         ),
-        None => println!("TLS          : insecure={}, ca_cert=none", cfg.insecure_tls),
+        None => println!(
+            "{}",
+            p.item(&format!(
+                "{} insecure={}, ca_cert={}",
+                p.dim("TLS         :"),
+                cfg.insecure_tls,
+                p.dim("none")
+            ))
+        ),
     }
-    println!("Proxies ({})  :", cfg.proxies.len());
+    println!(
+        "{}",
+        p.section(&format!(
+            "Proxy chain ({} hop{})",
+            cfg.proxies.len(),
+            if cfg.proxies.len() == 1 { "" } else { "s" }
+        ))
+    );
     for (idx, hop) in cfg.proxies.iter().enumerate() {
-        println!("  {}. {}", idx + 1, hop.display_addr());
+        println!(
+            "{}",
+            p.item(&format!(
+                "{}. {}",
+                p.dim(&(idx + 1).to_string()),
+                p.green(&hop.display_addr())
+            ))
+        );
     }
 }
 
