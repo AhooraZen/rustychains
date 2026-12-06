@@ -17,7 +17,7 @@ impl Palette {
     #[must_use]
     pub fn stdout() -> Self {
         Self {
-            enabled: color_allowed() && std::io::stdout().is_terminal(),
+            enabled: color_allowed(std::io::stdout().is_terminal()),
         }
     }
 
@@ -25,7 +25,7 @@ impl Palette {
     #[must_use]
     pub fn stderr() -> Self {
         Self {
-            enabled: color_allowed() && std::io::stderr().is_terminal(),
+            enabled: color_allowed(std::io::stderr().is_terminal()),
         }
     }
 
@@ -124,22 +124,37 @@ impl Palette {
     }
 }
 
-fn color_allowed() -> bool {
-    if std::env::var_os("FORCE_COLOR").is_some_and(|v| !v.is_empty() && v != "0") {
+fn color_allowed(is_terminal: bool) -> bool {
+    color_allowed_with(
+        is_terminal,
+        std::env::var_os("FORCE_COLOR").as_deref(),
+        std::env::var_os("NO_COLOR").as_deref(),
+        std::env::var("TERM").ok().as_deref(),
+    )
+}
+
+fn color_allowed_with(
+    is_terminal: bool,
+    force_color: Option<&std::ffi::OsStr>,
+    no_color: Option<&std::ffi::OsStr>,
+    term: Option<&str>,
+) -> bool {
+    if force_color.is_some_and(|v| !v.is_empty() && v != "0") {
         return true;
     }
-    if std::env::var_os("NO_COLOR").is_some() {
+    if !is_terminal {
         return false;
     }
-    !matches!(
-        std::env::var("TERM").ok().as_deref(),
-        Some("dumb") | Some("")
-    )
+    if no_color.is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    !matches!(term, Some("dumb") | Some(""))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
 
     #[test]
     fn plain_palette_emits_no_ansi_escapes() {
@@ -150,5 +165,38 @@ mod tests {
         assert_eq!(p.error("boom"), "==> ERROR: boom");
         assert_eq!(p.status_badge(true), "[OK]");
         assert_eq!(p.status_badge(false), "[UNAVAILABLE]");
+    }
+
+    #[test]
+    fn color_allowed_respects_force_color_and_non_empty_no_color() {
+        // FORCE_COLOR wins even when not a terminal
+        assert!(color_allowed_with(false, Some(OsStr::new("1")), None, None));
+        assert!(color_allowed_with(
+            false,
+            Some(OsStr::new("1")),
+            Some(OsStr::new("1")),
+            Some("dumb")
+        ));
+        // FORCE_COLOR="0" does not force color
+        assert!(!color_allowed_with(
+            false,
+            Some(OsStr::new("0")),
+            None,
+            None
+        ));
+        // Empty NO_COLOR does not disable color on a terminal
+        assert!(color_allowed_with(
+            true,
+            None,
+            Some(OsStr::new("")),
+            Some("xterm-256color")
+        ));
+        // Non-empty NO_COLOR disables color on a terminal
+        assert!(!color_allowed_with(
+            true,
+            None,
+            Some(OsStr::new("1")),
+            Some("xterm-256color")
+        ));
     }
 }

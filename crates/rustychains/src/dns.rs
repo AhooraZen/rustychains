@@ -18,6 +18,16 @@ pub const QTYPE_A: u16 = 1;
 pub const QTYPE_AAAA: u16 = 28;
 const QCLASS_IN: u16 = 1;
 
+/// Canonical UNIX domain socket paths for system DNS/mDNS resolver daemons.
+pub const DNS_DAEMON_SOCKETS: &[&str] = &[
+    "/run/systemd/resolve/io.systemd.Resolve",
+    "/run/systemd/resolve/io.systemd.Resolve.Monitor",
+    "/var/run/nscd/socket",
+    "/run/avahi-daemon/socket",
+    "/dev/socket/dnsproxyd",
+    "/dev/socket/mdnsd",
+];
+
 /// Validates that a domain name contains no control chars, whitespace, or NUL bytes
 /// (prevents HTTP CONNECT header injection and SOCKS4a NUL truncation).
 pub fn validate_domain_name(domain: &str) -> Result<()> {
@@ -158,6 +168,7 @@ impl FakeIpTable {
     #[inline]
     #[must_use]
     pub fn lookup(&self, ip: IpAddr) -> Option<String> {
+        let ip = crate::bypass::unmap_ipv4(ip);
         match ip {
             IpAddr::V4(v4) => {
                 if !self.is_fake_v4(v4) {
@@ -242,6 +253,7 @@ fn parse_qname(packet: &[u8], start: usize) -> Result<(String, usize)> {
     let mut jumped = false;
     let mut end_pos = start;
     let mut hops = 0usize;
+    let mut wire_len = 0usize;
 
     loop {
         if pos >= packet.len() {
@@ -249,6 +261,12 @@ fn parse_qname(packet: &[u8], start: usize) -> Result<(String, usize)> {
         }
         let len = packet[pos];
         if len == 0 {
+            wire_len += 1;
+            if wire_len > 255 {
+                return Err(RustyError::Dns(
+                    "DNS QNAME exceeds 255-byte wire limit".to_string(),
+                ));
+            }
             if !jumped {
                 end_pos = pos + 1;
             }
@@ -265,18 +283,45 @@ fn parse_qname(packet: &[u8], start: usize) -> Result<(String, usize)> {
                 jumped = true;
             }
             let ptr = usize::from(u16::from_be_bytes([len & 0x3F, packet[pos + 1]]));
+            if ptr < 12 || ptr >= pos {
+                return Err(RustyError::Dns(
+                    "invalid DNS compression pointer offset".to_string(),
+                ));
+            }
             pos = ptr;
             hops += 1;
             if hops > 32 {
                 return Err(RustyError::Dns("DNS pointer loop detected".to_string()));
             }
         } else {
+            if (len & 0xC0) != 0 {
+                return Err(RustyError::Dns(format!(
+                    "unsupported DNS label type byte 0x{len:02x}"
+                )));
+            }
             let label_len = usize::from(len);
+            wire_len += 1 + label_len;
+            if wire_len >= 255 {
+                return Err(RustyError::Dns(
+                    "DNS QNAME exceeds 255-byte wire limit".to_string(),
+                ));
+            }
             pos += 1;
             if pos + label_len > packet.len() {
                 return Err(RustyError::Dns("truncated DNS label".to_string()));
             }
-            labels.push(String::from_utf8_lossy(&packet[pos..pos + label_len]).into_owned());
+            let raw_label = &packet[pos..pos + label_len];
+            if raw_label
+                .iter()
+                .any(|&b| !b.is_ascii() || b.is_ascii_control())
+            {
+                return Err(RustyError::Dns(
+                    "DNS label contains non-ASCII or control bytes".to_string(),
+                ));
+            }
+            let label = std::str::from_utf8(raw_label)
+                .map_err(|_| RustyError::Dns("invalid UTF-8 in DNS label".to_string()))?;
+            labels.push(label.to_string());
             pos += label_len;
         }
     }
@@ -383,10 +428,10 @@ pub async fn handle_dns_query(
         q.qtype,
         chain.config().upstream_dns
     );
-    match forward_dns_over_proxy_tcp(query, chain).await {
+    match forward_dns_over_proxy_tcp(query, q.tx_id, chain).await {
         Ok(resp) => Ok(resp),
         Err(tcp_err) => {
-            if let Ok(resp) = forward_dns_over_socks5_udp(query, chain).await {
+            if let Ok(resp) = forward_dns_over_socks5_udp(query, q.tx_id, chain).await {
                 return Ok(resp);
             }
             debug!("DNS upstream forwarding failed: {tcp_err}");
@@ -395,7 +440,27 @@ pub async fn handle_dns_query(
     }
 }
 
-async fn forward_dns_over_proxy_tcp(query: &[u8], chain: &Arc<ProxyChain>) -> Result<Vec<u8>> {
+fn validate_dns_response(resp: &[u8], expected_tx_id: u16) -> Result<()> {
+    if resp.len() < 12 {
+        return Err(RustyError::Dns(format!(
+            "upstream DNS response too short: {} bytes",
+            resp.len()
+        )));
+    }
+    let resp_tx_id = u16::from_be_bytes([resp[0], resp[1]]);
+    if resp_tx_id != expected_tx_id {
+        return Err(RustyError::Dns(format!(
+            "upstream DNS tx_id mismatch: expected 0x{expected_tx_id:04x}, got 0x{resp_tx_id:04x}"
+        )));
+    }
+    Ok(())
+}
+
+async fn forward_dns_over_proxy_tcp(
+    query: &[u8],
+    expected_tx_id: u16,
+    chain: &Arc<ProxyChain>,
+) -> Result<Vec<u8>> {
     let upstream = parse_upstream_dns(&chain.config().upstream_dns)?;
     let io_timeout = chain.config().io_timeout;
     let mut stream = chain.dial_tcp(&upstream).await?;
@@ -415,13 +480,19 @@ async fn forward_dns_over_proxy_tcp(query: &[u8], chain: &Arc<ProxyChain>) -> Re
         Ok::<Vec<u8>, std::io::Error>(resp)
     };
 
-    timeout(io_timeout, io_fut)
+    let resp = timeout(io_timeout, io_fut)
         .await
         .map_err(|_| RustyError::Timeout(io_timeout.as_millis() as u64))?
-        .map_err(RustyError::Io)
+        .map_err(RustyError::Io)?;
+    validate_dns_response(&resp, expected_tx_id)?;
+    Ok(resp)
 }
 
-async fn forward_dns_over_socks5_udp(query: &[u8], chain: &Arc<ProxyChain>) -> Result<Vec<u8>> {
+async fn forward_dns_over_socks5_udp(
+    query: &[u8],
+    expected_tx_id: u16,
+    chain: &Arc<ProxyChain>,
+) -> Result<Vec<u8>> {
     let upstream = parse_upstream_dns(&chain.config().upstream_dns)?;
     let relay = chain.dial_udp_associate().await?;
     relay.send_to(&upstream, query).await?;
@@ -430,25 +501,81 @@ async fn forward_dns_over_socks5_udp(query: &[u8], chain: &Arc<ProxyChain>) -> R
         .await
         .map_err(|_| RustyError::Timeout(chain.config().io_timeout.as_millis() as u64))??;
     buf.truncate(n);
+    validate_dns_response(&buf, expected_tx_id)?;
     Ok(buf)
 }
 
-fn parse_upstream_dns(spec: &str) -> Result<TargetAddr> {
+/// Parses an upstream DNS server specification (`ip`, `ip:port`, `[ipv6]:port`, `host`, or `host:port`).
+pub fn parse_upstream_dns(spec: &str) -> Result<TargetAddr> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err(RustyError::Config(
+            "upstream_dns must not be empty".to_string(),
+        ));
+    }
     if let Ok(sa) = spec.parse::<SocketAddr>() {
+        if sa.port() == 0 {
+            return Err(RustyError::Config(
+                "upstream_dns port 0 is not allowed".to_string(),
+            ));
+        }
         return Ok(TargetAddr::Ip(sa));
     }
     if let Ok(ip) = spec.parse::<IpAddr>() {
         return Ok(TargetAddr::Ip(SocketAddr::new(ip, 53)));
     }
-    if let Some((host, port_str)) = spec.rsplit_once(':')
-        && let Ok(port) = port_str.parse::<u16>()
-    {
-        return Ok(TargetAddr::Domain(
-            host.trim_matches(|c| c == '[' || c == ']').to_string(),
-            port,
-        ));
+    if let Some(after_open) = spec.strip_prefix('[') {
+        let (ip_str, rest) = after_open.split_once(']').ok_or_else(|| {
+            RustyError::Config(format!("unclosed IPv6 bracket in upstream_dns '{spec}'"))
+        })?;
+        let ip: Ipv6Addr = ip_str.parse().map_err(|_| {
+            RustyError::Config(format!("invalid IPv6 address in upstream_dns '{spec}'"))
+        })?;
+        let port = if rest.is_empty() {
+            53
+        } else if let Some(port_str) = rest.strip_prefix(':') {
+            let p = port_str.parse::<u16>().map_err(|_| {
+                RustyError::Config(format!("invalid port in upstream_dns '{spec}'"))
+            })?;
+            if p == 0 {
+                return Err(RustyError::Config(
+                    "upstream_dns port 0 is not allowed".to_string(),
+                ));
+            }
+            p
+        } else {
+            return Err(RustyError::Config(format!("invalid upstream_dns '{spec}'")));
+        };
+        return Ok(TargetAddr::Ip(SocketAddr::new(IpAddr::V6(ip), port)));
     }
-    Ok(TargetAddr::Domain(spec.to_string(), 53))
+
+    let (host, port) = match spec.rsplit_once(':') {
+        Some((h, port_str)) => {
+            if h.contains(':') {
+                return Err(RustyError::Config(format!(
+                    "IPv6 upstream_dns must be bracketed: '{spec}'"
+                )));
+            }
+            let p = port_str.parse::<u16>().map_err(|_| {
+                RustyError::Config(format!("invalid port in upstream_dns '{spec}'"))
+            })?;
+            if p == 0 {
+                return Err(RustyError::Config(
+                    "upstream_dns port 0 is not allowed".to_string(),
+                ));
+            }
+            (h, p)
+        }
+        None => (spec, 53),
+    };
+
+    if host.is_empty() || host.contains('[') || host.contains(']') {
+        return Err(RustyError::Config(format!(
+            "invalid host in upstream_dns '{spec}'"
+        )));
+    }
+    validate_domain_name(host)?;
+    Ok(TargetAddr::Domain(host.to_string(), port))
 }
 
 #[cfg(test)]
@@ -507,5 +634,88 @@ mod tests {
             0x00, 0x01, 0x00, 0x01,
         ];
         assert!(parse_dns_query(&bad).is_err());
+    }
+
+    #[test]
+    fn lookup_unmaps_ipv4_mapped_ipv6() {
+        let table = FakeIpTable::new(Ipv4Addr::new(198, 18, 0, 0));
+        let ip4 = table.allocate_v4("mapped.internal");
+        let mapped = IpAddr::V6(ip4.to_ipv6_mapped());
+        assert_eq!(table.lookup(mapped).as_deref(), Some("mapped.internal"));
+    }
+
+    #[test]
+    fn parse_qname_hardening() {
+        // Invalid label type (0x41)
+        let bad_label_type = vec![
+            0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, b'a',
+            0x00, 0x00, 0x01, 0x00, 0x01,
+        ];
+        assert!(parse_dns_query(&bad_label_type).is_err());
+
+        // Pointer into header (< 12)
+        let ptr_header = vec![
+            0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x02,
+            0x00, 0x01, 0x00, 0x01,
+        ];
+        assert!(parse_dns_query(&ptr_header).is_err());
+
+        // Forward pointer (>= pos)
+        let ptr_forward = vec![
+            0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x0E,
+            0x01, b'a', 0x00, 0x00, 0x01, 0x00, 0x01,
+        ];
+        assert!(parse_dns_query(&ptr_forward).is_err());
+
+        // Non-ASCII byte in label
+        let non_ascii = vec![
+            0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xFF,
+            0x00, 0x00, 0x01, 0x00, 0x01,
+        ];
+        assert!(parse_dns_query(&non_ascii).is_err());
+
+        // Wire length > 255 bytes (four 63-byte labels = 4 * 64 = 256 + 1 = 257 > 255)
+        let mut too_long = vec![
+            0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        for _ in 0..4 {
+            too_long.push(63);
+            too_long.extend_from_slice(&[b'a'; 63]);
+        }
+        too_long.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+        assert!(parse_dns_query(&too_long).is_err());
+    }
+
+    #[test]
+    fn validate_dns_response_checks_len_and_tx_id() {
+        assert!(validate_dns_response(&[0u8; 11], 0x1234).is_err());
+        let mut resp = vec![0u8; 12];
+        resp[0] = 0x12;
+        resp[1] = 0x35;
+        assert!(validate_dns_response(&resp, 0x1234).is_err());
+        resp[1] = 0x34;
+        assert!(validate_dns_response(&resp, 0x1234).is_ok());
+    }
+
+    #[test]
+    fn parse_upstream_dns_validation() {
+        assert_eq!(
+            parse_upstream_dns("1.1.1.1").expect("ip"),
+            TargetAddr::Ip("1.1.1.1:53".parse().expect("sa"))
+        );
+        assert_eq!(
+            parse_upstream_dns("[2606:4700:4700::1111]:5353").expect("v6"),
+            TargetAddr::Ip("[2606:4700:4700::1111]:5353".parse().expect("sa"))
+        );
+        assert_eq!(
+            parse_upstream_dns("dns.quad9.net:853").expect("domain"),
+            TargetAddr::Domain("dns.quad9.net".to_string(), 853)
+        );
+        assert!(parse_upstream_dns("").is_err());
+        assert!(parse_upstream_dns(":53").is_err());
+        assert!(parse_upstream_dns("1.1.1.1:0").is_err());
+        assert!(parse_upstream_dns("dns.quad9.net:0").is_err());
+        assert!(parse_upstream_dns("dns.quad9.net:abc").is_err());
+        assert!(parse_upstream_dns("bad host/path:53").is_err());
     }
 }

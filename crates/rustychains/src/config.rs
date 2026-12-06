@@ -145,6 +145,9 @@ pub struct ProxyHop {
 impl ProxyHop {
     #[must_use]
     pub fn display_addr(&self) -> String {
+        if self.protocol == ProxyProtocol::Direct {
+            return "direct://".to_string();
+        }
         let proto = match self.protocol {
             ProxyProtocol::Socks5 => "socks5",
             ProxyProtocol::Socks4 => "socks4",
@@ -180,8 +183,9 @@ impl ProxyHop {
         }
 
         let (scheme, rest) = trimmed.split_once("://").ok_or_else(|| {
+            let safe_raw = redact_uri_for_error(raw);
             RustyError::Config(format!(
-                "invalid proxy URI '{raw}': missing '://' scheme separator"
+                "invalid proxy URI '{safe_raw}': missing '://' scheme separator"
             ))
         })?;
 
@@ -193,8 +197,9 @@ impl ProxyHop {
             "https" => ProxyProtocol::Https,
             "direct" | "raw" => ProxyProtocol::Direct,
             other => {
+                let safe_raw = redact_uri_for_error(raw);
                 return Err(RustyError::Config(format!(
-                    "unsupported proxy scheme '{other}' in '{raw}'"
+                    "unsupported proxy scheme '{other}' in '{safe_raw}'"
                 )));
             }
         };
@@ -215,12 +220,19 @@ impl ProxyHop {
         if let Some(p) = path
             && !p.is_empty()
         {
+            let safe_raw = redact_uri_for_error(raw);
             return Err(RustyError::Config(format!(
-                "unexpected path '/{p}' in proxy URI '{raw}'"
+                "unexpected path '/{p}' in proxy URI '{safe_raw}'"
             )));
         }
 
-        if protocol == ProxyProtocol::Direct && authority.is_empty() {
+        if protocol == ProxyProtocol::Direct {
+            if !authority.is_empty() || query.is_some_and(|q| !q.is_empty()) {
+                let safe_raw = redact_uri_for_error(raw);
+                return Err(RustyError::Config(format!(
+                    "direct/raw proxy URI must not specify authority or query in '{safe_raw}'"
+                )));
+            }
             return Ok(Self {
                 protocol: ProxyProtocol::Direct,
                 host: String::new(),
@@ -269,6 +281,18 @@ impl ProxyHop {
     }
 }
 
+fn redact_uri_for_error(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return raw.to_string();
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(auth_end);
+    let Some((_, hostport)) = authority.rsplit_once('@') else {
+        return raw.to_string();
+    };
+    format!("{scheme}://[REDACTED]@{hostport}{suffix}")
+}
+
 fn parse_userinfo(userinfo: &str, raw: &str) -> Result<Option<ProxyAuth>> {
     if userinfo.is_empty() {
         return Ok(None);
@@ -283,15 +307,16 @@ fn parse_userinfo(userinfo: &str, raw: &str) -> Result<Option<ProxyAuth>> {
 }
 
 fn parse_host_port(hostport: &str, default_port: u16, raw: &str) -> Result<(String, u16)> {
+    let safe_raw = redact_uri_for_error(raw);
     if hostport.is_empty() {
         return Err(RustyError::Config(format!(
-            "missing host in proxy URI '{raw}'"
+            "missing host in proxy URI '{safe_raw}'"
         )));
     }
 
     if let Some(after_open) = hostport.strip_prefix('[') {
         let (ipv6_str, remainder) = after_open.split_once(']').ok_or_else(|| {
-            RustyError::Config(format!("unclosed IPv6 bracket in proxy URI '{raw}'"))
+            RustyError::Config(format!("unclosed IPv6 bracket in proxy URI '{safe_raw}'"))
         })?;
         if ipv6_str.is_empty()
             || ipv6_str
@@ -300,7 +325,7 @@ fn parse_host_port(hostport: &str, default_port: u16, raw: &str) -> Result<(Stri
             || ipv6_str.parse::<Ipv6Addr>().is_err()
         {
             return Err(RustyError::Config(format!(
-                "invalid IPv6 host '[{ipv6_str}]' in proxy URI '{raw}'"
+                "invalid IPv6 host '[{ipv6_str}]' in proxy URI '{safe_raw}'"
             )));
         }
         let port = if remainder.is_empty() {
@@ -309,7 +334,7 @@ fn parse_host_port(hostport: &str, default_port: u16, raw: &str) -> Result<(Stri
             parse_port(port_str, raw)?
         } else {
             return Err(RustyError::Config(format!(
-                "invalid characters after IPv6 host in proxy URI '{raw}'"
+                "invalid characters after IPv6 host in proxy URI '{safe_raw}'"
             )));
         };
         return Ok((ipv6_str.to_string(), port));
@@ -317,7 +342,7 @@ fn parse_host_port(hostport: &str, default_port: u16, raw: &str) -> Result<(Stri
 
     if hostport.contains('[') || hostport.contains(']') {
         return Err(RustyError::Config(format!(
-            "unexpected bracket in host in proxy URI '{raw}'"
+            "unexpected bracket in host in proxy URI '{safe_raw}'"
         )));
     }
 
@@ -325,7 +350,7 @@ fn parse_host_port(hostport: &str, default_port: u16, raw: &str) -> Result<(Stri
         Some((h, port_str)) => {
             if port_str.contains(':') {
                 return Err(RustyError::Config(format!(
-                    "IPv6 address must be enclosed in brackets in proxy URI '{raw}'"
+                    "IPv6 address must be enclosed in brackets in proxy URI '{safe_raw}'"
                 )));
             }
             (h, parse_port(port_str, raw)?)
@@ -335,7 +360,7 @@ fn parse_host_port(hostport: &str, default_port: u16, raw: &str) -> Result<(Stri
 
     if host.is_empty() {
         return Err(RustyError::Config(format!(
-            "missing host in proxy URI '{raw}'"
+            "missing host in proxy URI '{safe_raw}'"
         )));
     }
     if host
@@ -343,7 +368,7 @@ fn parse_host_port(hostport: &str, default_port: u16, raw: &str) -> Result<(Stri
         .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
     {
         return Err(RustyError::Config(format!(
-            "invalid host '{host}' in proxy URI '{raw}'"
+            "invalid host '{host}' in proxy URI '{safe_raw}'"
         )));
     }
 
@@ -351,25 +376,27 @@ fn parse_host_port(hostport: &str, default_port: u16, raw: &str) -> Result<(Stri
 }
 
 fn parse_port(port_str: &str, raw: &str) -> Result<u16> {
+    let safe_raw = redact_uri_for_error(raw);
     if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
         return Err(RustyError::Config(format!(
-            "invalid port '{port_str}' in proxy URI '{raw}'"
+            "invalid port '{port_str}' in proxy URI '{safe_raw}'"
         )));
     }
     let port = port_str.parse::<u16>().map_err(|_| {
         RustyError::Config(format!(
-            "port out of range '{port_str}' in proxy URI '{raw}'"
+            "port out of range '{port_str}' in proxy URI '{safe_raw}'"
         ))
     })?;
     if port == 0 {
         return Err(RustyError::Config(format!(
-            "port 0 is not allowed in proxy URI '{raw}'"
+            "port 0 is not allowed in proxy URI '{safe_raw}'"
         )));
     }
     Ok(port)
 }
 
 fn percent_decode_strict(input: &str, raw: &str) -> Result<String> {
+    let safe_raw = redact_uri_for_error(raw);
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -377,12 +404,12 @@ fn percent_decode_strict(input: &str, raw: &str) -> Result<String> {
         if bytes[i] == b'%' {
             if i + 2 >= bytes.len() {
                 return Err(RustyError::Config(format!(
-                    "malformed percent-encoding in proxy URI '{raw}'"
+                    "malformed percent-encoding in proxy URI '{safe_raw}'"
                 )));
             }
             let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) else {
                 return Err(RustyError::Config(format!(
-                    "malformed percent-encoding in proxy URI '{raw}'"
+                    "malformed percent-encoding in proxy URI '{safe_raw}'"
                 )));
             };
             out.push((hi << 4) | lo);
@@ -394,12 +421,12 @@ fn percent_decode_strict(input: &str, raw: &str) -> Result<String> {
     }
     let decoded = String::from_utf8(out).map_err(|_| {
         RustyError::Config(format!(
-            "non-UTF-8 percent-encoded credentials in proxy URI '{raw}'"
+            "non-UTF-8 percent-encoded credentials in proxy URI '{safe_raw}'"
         ))
     })?;
     if decoded.chars().any(char::is_control) {
         return Err(RustyError::Config(format!(
-            "control character not allowed in proxy credentials in '{raw}'"
+            "control character not allowed in proxy credentials in '{safe_raw}'"
         )));
     }
     Ok(decoded)
@@ -461,6 +488,7 @@ impl Default for Config {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TomlConfig {
     mode: Option<String>,
     chain_len: Option<usize>,
@@ -470,6 +498,7 @@ struct TomlConfig {
     connect_timeout_ms: Option<u64>,
     io_timeout_ms: Option<u64>,
     quiet: Option<bool>,
+    #[serde(alias = "insecure_tls")]
     insecure: Option<bool>,
     ca_cert: Option<PathBuf>,
     dead_threshold: Option<u32>,
@@ -477,6 +506,27 @@ struct TomlConfig {
     bypass: Option<Vec<String>>,
     bypass_domains: Option<Vec<String>>,
     proxies: Option<Vec<String>>,
+}
+
+#[cfg(unix)]
+fn is_trusted_cwd_config(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    // SAFETY: `geteuid()` is a thread-safe POSIX syscall with no pointer arguments or preconditions.
+    let euid = unsafe { libc::geteuid() };
+    let trusted = meta.uid() == euid && (meta.mode() & 0o022) == 0;
+    if !trusted {
+        eprintln!(
+            "rustychains: ignoring untrusted config '{}' (must be owned by uid {euid} and not group/world-writable)",
+            path.display()
+        );
+    }
+    trusted
 }
 
 /// Discovers a config file following the classic `proxychains-ng` search order:
@@ -495,10 +545,20 @@ pub fn discover_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
     {
         return Some(PathBuf::from(env_path));
     }
-    let mut candidates = vec![
-        PathBuf::from("./rustychains.toml"),
-        PathBuf::from("./proxychains.conf"),
-    ];
+    for cwd_candidate in [
+        Path::new("./rustychains.toml"),
+        Path::new("./proxychains.conf"),
+    ] {
+        #[cfg(unix)]
+        if is_trusted_cwd_config(cwd_candidate) {
+            return Some(cwd_candidate.to_path_buf());
+        }
+        #[cfg(not(unix))]
+        if cwd_candidate.is_file() {
+            return Some(cwd_candidate.to_path_buf());
+        }
+    }
+    let mut candidates = Vec::new();
     if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
@@ -649,11 +709,17 @@ pub fn parse_legacy_proxychains_conf(raw: &str, cfg: &mut Config) -> Result<()> 
 
     for (line_idx, raw_line) in raw.lines().enumerate() {
         let line_no = line_idx + 1;
-        // Strip inline `#` comments outside of tokens
-        let line = match raw_line.split_once('#') {
-            Some((before, _)) => before.trim(),
-            None => raw_line.trim(),
-        };
+        // Strip `#` comments only at line start or after whitespace so `#` in passwords is preserved.
+        let trimmed_start = raw_line.trim_start();
+        if trimmed_start.starts_with('#') {
+            continue;
+        }
+        let without_comment = trimmed_start
+            .as_bytes()
+            .windows(2)
+            .position(|w| w[1] == b'#' && (w[0] == b' ' || w[0] == b'\t'))
+            .map_or(trimmed_start, |idx| &trimmed_start[..idx]);
+        let line = without_comment.trim();
         if line.is_empty() {
             continue;
         }
@@ -761,19 +827,37 @@ pub fn parse_legacy_proxychains_conf(raw: &str, cfg: &mut Config) -> Result<()> 
                     "line {line_no}: expected '<type> <host> <port> [user pass]'"
                 )));
             }
-            let host = parts[1].to_string();
+            let raw_host = parts[1];
+            let host = raw_host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(raw_host);
+            if host.is_empty() || host.chars().any(|c| c.is_ascii_control()) {
+                return Err(RustyError::Config(format!(
+                    "line {line_no}: invalid host '{raw_host}'"
+                )));
+            }
             let port = parts[2].parse::<u16>().map_err(|_| {
                 RustyError::Config(format!("line {line_no}: invalid port '{}'", parts[2]))
             })?;
-            let auth = if parts.len() >= 5 {
+            if port == 0 {
+                return Err(RustyError::Config(format!(
+                    "line {line_no}: port 0 is not allowed"
+                )));
+            }
+            let auth = if parts.len() >= 4 {
+                let username = parts[3];
+                let password = parts.get(4).copied().unwrap_or("");
+                if username.chars().any(|c| c.is_ascii_control())
+                    || password.chars().any(|c| c.is_ascii_control())
+                {
+                    return Err(RustyError::Config(format!(
+                        "line {line_no}: control character not allowed in proxy credentials"
+                    )));
+                }
                 Some(ProxyAuth {
-                    username: parts[3].to_string(),
-                    password: parts[4].to_string(),
-                })
-            } else if parts.len() == 4 {
-                Some(ProxyAuth {
-                    username: parts[3].to_string(),
-                    password: String::new(),
+                    username: username.to_string(),
+                    password: password.to_string(),
                 })
             } else {
                 None
@@ -781,7 +865,7 @@ pub fn parse_legacy_proxychains_conf(raw: &str, cfg: &mut Config) -> Result<()> 
 
             cfg.proxies.push(ProxyHop {
                 protocol,
-                host,
+                host: host.to_string(),
                 port,
                 auth,
                 insecure_tls: cfg.insecure_tls,
@@ -1055,5 +1139,97 @@ mod tests {
         assert!(ProxyHop::parse_uri("socks5://::1:1080", false).is_err());
         assert!(ProxyHop::parse_uri("socks5://127.0.0.1:1080/extra", false).is_err());
         assert!(ProxyHop::parse_uri("ftp://127.0.0.1:21", false).is_err());
+    }
+
+    #[test]
+    fn parse_uri_redacts_credentials_in_errors() {
+        for bad in [
+            "socks5://alice:supersecret@127.0.0.1:0",
+            "socks5://alice:supersecret@127.0.0.1:abc",
+            "socks5://alice:supersecret@bad host:1080",
+            "socks5://alice:p%ZZsecret@127.0.0.1:1080",
+            "socks5://alice:supersecret@127.0.0.1:1080/extra",
+            "ftp://alice:supersecret@127.0.0.1:21",
+        ] {
+            let err = ProxyHop::parse_uri(bad, false).unwrap_err().to_string();
+            assert!(
+                !err.contains("supersecret") && !err.contains("alice"),
+                "error leaked credentials for {bad}: {err}"
+            );
+            assert!(
+                err.contains("[REDACTED]@"),
+                "error missing [REDACTED]@ for {bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_display_and_reject_authority_or_query() {
+        let direct = ProxyHop::parse_uri("direct://", false).expect("valid direct");
+        assert_eq!(direct.display_addr(), "direct://");
+
+        assert!(ProxyHop::parse_uri("direct://example.com", false).is_err());
+        assert!(ProxyHop::parse_uri("raw://127.0.0.1:1080", false).is_err());
+        assert!(ProxyHop::parse_uri("direct://?insecure=1", false).is_err());
+        assert!(ProxyHop::parse_uri("raw:///?foo=bar", false).is_err());
+    }
+
+    #[test]
+    fn toml_denies_unknown_fields_and_accepts_insecure_tls_alias() {
+        let mut cfg = Config::default();
+        assert!(parse_toml_config("unknown_key = true\n", &mut cfg).is_err());
+
+        let mut cfg2 = Config::default();
+        parse_toml_config("insecure_tls = true\n", &mut cfg2).expect("insecure_tls alias");
+        assert!(cfg2.insecure_tls);
+    }
+
+    #[test]
+    fn legacy_conf_hardening() {
+        let raw = "\
+strict_chain
+[ProxyList]
+socks5 127.0.0.1 1080 user p#ss#word # trailing comment
+socks5 [::1] 1080
+";
+        let mut cfg = Config::default();
+        parse_legacy_proxychains_conf(raw, &mut cfg).expect("valid legacy conf");
+        assert_eq!(cfg.proxies.len(), 2);
+        let auth = cfg.proxies[0].auth.as_ref().expect("auth");
+        assert_eq!(auth.username, "user");
+        assert_eq!(auth.password, "p#ss#word");
+        assert_eq!(cfg.proxies[1].host, "::1");
+        assert_eq!(cfg.proxies[1].display_addr(), "socks5://[::1]:1080");
+
+        let mut bad_port = Config::default();
+        assert!(
+            parse_legacy_proxychains_conf("[ProxyList]\nsocks5 127.0.0.1 0\n", &mut bad_port)
+                .is_err()
+        );
+
+        let mut bad_ctrl = Config::default();
+        assert!(
+            parse_legacy_proxychains_conf(
+                "[ProxyList]\nsocks5 127.0.0.1 1080 user p\x07ss\n",
+                &mut bad_ctrl
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cwd_config_trust_checks_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = tempfile::NamedTempFile::new().expect("temp file");
+        fs::set_permissions(f.path(), fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        assert!(is_trusted_cwd_config(f.path()));
+
+        fs::set_permissions(f.path(), fs::Permissions::from_mode(0o620)).expect("chmod 620");
+        assert!(!is_trusted_cwd_config(f.path()));
+
+        fs::set_permissions(f.path(), fs::Permissions::from_mode(0o666)).expect("chmod 666");
+        assert!(!is_trusted_cwd_config(f.path()));
     }
 }
