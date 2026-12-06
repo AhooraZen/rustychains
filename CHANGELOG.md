@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to `rustychains` are documented here.
+
+## [0.4.0] - 2026-12-06
+
+### Security & Leak Prevention
+- **Hardened `seccomp-BPF` (`ptrace`):** Non-native `AUDIT_ARCH` now returns `SECCOMP_RET_ERRNO | ENOSYS` (closing 32-bit compat bypass); `SYS_io_uring_setup` returns `ENOSYS` for clean fallback; added `SYS_sendmmsg` interception.
+- **Zero DNS Leak on Arch/CachyOS & Android:** `ptrace` blocks `AF_UNIX` connections to `systemd-resolved`, `avahi-daemon`, `dnsproxyd`, and `mdnsd` with `-ENOENT`; `netns` checks `MS_REC | MS_SLAVE` return value (fail-closed) and bind-mounts `/dev/null` over all Linux & Android DNS daemon sockets.
+- **Authenticated Local Preload Bridges:** Per-session 128-bit random token (`RUSTYCHAINS_BRIDGE_TOKEN`) verified in constant time on all IPv4/IPv6 TCP and Fake-IP DNS IPC connections.
+- **Custom PEM CA Bundle (`--ca-cert`):** Load corporate/self-signed CA certificates into `rustls::RootCertStore` alongside `webpki-roots` without disabling verification (`-k`).
+- **Thread-Safe Service Resolution:** Replaced unsynchronized `libc::getservbyname()` in `rustychains-preload` with a lock-free static IANA lookup table.
+
+### Reliability & Performance
+- **`netns` Stack Hardening:** Immediate `iface.poll()` on SYN admission (prevents concurrent SYN slot swaps), `WouldBlock` retention with `async_tun.writable()` wakeup (zero silent drops), and 256 KiB per-flow `FlowBackpressure` cap.
+- **`ptrace` Optimization & Lifecycle:** Pre-filter `AF_UNIX`/loopback/bypass CIDRs before socket probing, cache `tid -> tgid`, handle `pidfd_getfd` `ENOSYS`/`EPERM` cleanly on older kernels/Android, and evict idle `BridgeRegistry` listeners via 120s TTL + 256-entry cap.
+- **Proxy Chain Fixes:** Fixed `dial_dynamic` on `Direct`-only chains, fixed `tunnel_hop` health penalty attribution (`cur_idx`), and enabled multi-candidate `Failover`/`Dynamic`/`Random`/`RoundRobin` UDP ASSOCIATE with health tracking.
+- **`preload` IPv6 Safety:** Removed broken fallback from IPv6 bridge port to IPv4 bridge port (returns `ENETUNREACH`).
+
+### CLI, Portability & Packaging
+- Added `--json` output for `--doctor`, `--stats`, and `--check-config`, plus standalone `--check-config` validation.
+- Respected `quiet = true` / `quiet_mode` from config files and `chain_len = N` (`=` syntax) in legacy `proxychains.conf`.
+- Removed hardcoded cross-linker from `.cargo/config.toml` so native Arch Linux ARM (`aarch64`) `makepkg` builds work out of the box.
+- Added multi-arch GitHub Actions CI (`.github/workflows/ci.yml`), updated `packaging/arch/PKGBUILD` to BSD-3-Clause, and expanded test coverage to 51 Rust tests + 17 E2E scenarios.

@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target
+**/target
+/dist
+
+# Editor & OS files
+.DS_Store
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Local test & temp files
+*.tmp
+*.log
+*.zip
+.env
+
+# Python
+__pycache__/
+*.py[cod]

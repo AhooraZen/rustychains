@@ -1,0 +1,9 @@
+# Intentionally left without unconditional [target.aarch64-unknown-linux-gnu]
+# linker/runner overrides so native `cargo build`, `cargo test`, and `makepkg`
+# on real aarch64 Linux hardware use the host toolchain without requiring a
+# cross-compiler or QEMU.
+#
+# When cross-compiling to aarch64-unknown-linux-gnu from a non-aarch64 host,
+# use `scripts/build-release.sh --target aarch64-unknown-linux-gnu` or export:
+#   CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+#   CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu"

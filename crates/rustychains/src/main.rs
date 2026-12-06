@@ -1,0 +1,365 @@
+use clap::Parser;
+use rustychains::bypass::Cidr;
+use rustychains::cli::Cli;
+use rustychains::config::{Config, ProxyHop, discover_config_path, load_config_file, quote_json};
+use rustychains::dns::FakeIpTable;
+use rustychains::doctor::run_doctor;
+use rustychains::engine::{SelectedEngine, run_engine, select_engine};
+use rustychains::error::{Result, RustyError};
+use rustychains::proxy::chain::ProxyChain;
+use rustychains::stats::Stats;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+use tracing_subscriber::EnvFilter;
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    if cli.doctor {
+        init_logging(cli.quiet, cli.verbose);
+        let code = run_doctor(cli.json);
+        return ExitCode::from(code as u8);
+    }
+
+    if cli.check_config {
+        return run_check_config(&cli);
+    }
+
+    match run(cli) {
+        Ok(code) => ExitCode::from((code & 0xFF) as u8),
+        Err(err) => {
+            eprintln!("[rustychains] error: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn load_and_merge_config(cli: &Cli) -> Result<(Config, Option<PathBuf>)> {
+    let mut cfg = Config::default();
+    let mut loaded_path = None;
+
+    // Load config file if explicitly provided OR if no CLI -p proxies were passed.
+    if (cli.config.is_some() || cli.proxies.is_empty())
+        && let Some(path) = discover_config_path(cli.config.as_deref())
+    {
+        load_config_file(&path, &mut cfg)?;
+        loaded_path = Some(path);
+    }
+
+    // Apply CLI overrides
+    if cli.insecure {
+        cfg.insecure_tls = true;
+        for hop in &mut cfg.proxies {
+            hop.insecure_tls = true;
+        }
+    }
+    if let Some(ca_cert) = &cli.ca_cert {
+        cfg.ca_cert = Some(ca_cert.clone());
+    }
+    if !cli.proxies.is_empty() {
+        cfg.proxies.clear();
+        for uri in &cli.proxies {
+            cfg.proxies
+                .push(ProxyHop::parse_uri(uri, cfg.insecure_tls)?);
+        }
+    }
+    if let Some(mode) = cli.mode {
+        cfg.mode = mode.into();
+    }
+    if let Some(len) = cli.chain_len {
+        cfg.chain_len = Some(len);
+    }
+    if let Some(engine) = cli.engine {
+        cfg.engine = engine.into();
+    }
+    if let Some(dns_mode) = cli.dns_mode {
+        cfg.dns_mode = dns_mode.into();
+    }
+    if let Some(up) = &cli.upstream_dns {
+        cfg.upstream_dns = up.clone();
+    }
+    if !cli.no_local_bypass {
+        cfg.bypass.add_default_local_cidrs();
+    }
+    for cidr in &cli.bypass {
+        cfg.bypass.add_cidr(Cidr::parse(cidr)?);
+    }
+    for dom in &cli.bypass_domains {
+        cfg.bypass.add_domain_glob(dom);
+    }
+    if let Some(ms) = cli.connect_timeout_ms {
+        cfg.connect_timeout = Duration::from_millis(ms);
+    }
+    if let Some(ms) = cli.io_timeout_ms {
+        cfg.io_timeout = Duration::from_millis(ms);
+    }
+    if cli.quiet {
+        cfg.quiet = true;
+    } else if cli.verbose > 0 {
+        cfg.quiet = false;
+    }
+    cfg.verbose = cli.verbose;
+    cfg.stats = cli.stats;
+
+    if cfg.proxies.is_empty() {
+        return Err(RustyError::Config(
+            "no proxies configured: pass `-p <URI>` or provide a config file with `-f`".to_string(),
+        ));
+    }
+    if cfg.chain_len == Some(0) {
+        return Err(RustyError::Config("chain_len must be >= 1".to_string()));
+    }
+    if let Some(ca) = &cfg.ca_cert
+        && !ca.is_file()
+    {
+        return Err(RustyError::Config(format!(
+            "CA certificate file not found: '{}'",
+            ca.display()
+        )));
+    }
+
+    Ok((cfg, loaded_path))
+}
+
+fn run_check_config(cli: &Cli) -> ExitCode {
+    match load_and_merge_config(cli) {
+        Ok((cfg, loaded_path)) => {
+            init_logging(cfg.quiet, cfg.verbose);
+            let resolved_engine = select_engine(cfg.engine).ok();
+            if cli.json {
+                println!(
+                    "{}",
+                    format_check_config_json(&cfg, loaded_path.as_deref(), resolved_engine)
+                );
+            } else {
+                print_check_config_text(&cfg, loaded_path.as_deref(), resolved_engine);
+            }
+            ExitCode::from(0)
+        }
+        Err(err) => {
+            if cli.json {
+                println!(
+                    "{{\"valid\":false,\"error\":{}}}",
+                    quote_json(&err.to_string())
+                );
+            } else {
+                eprintln!("[rustychains] config error: {err}");
+            }
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn format_check_config_json(
+    cfg: &Config,
+    loaded_path: Option<&Path>,
+    resolved_engine: Option<SelectedEngine>,
+) -> String {
+    let config_file = match loaded_path {
+        Some(p) => quote_json(&p.display().to_string()),
+        None => "null".to_string(),
+    };
+    let chain_len = match cfg.chain_len {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    };
+    let resolved = match resolved_engine {
+        Some(e) => quote_json(e.as_str()),
+        None => "null".to_string(),
+    };
+    let ca_cert = match &cfg.ca_cert {
+        Some(p) => quote_json(&p.display().to_string()),
+        None => "null".to_string(),
+    };
+    let proxies_json: Vec<String> = cfg
+        .proxies
+        .iter()
+        .map(|h| quote_json(&h.display_addr()))
+        .collect();
+
+    format!(
+        "{{\
+\"valid\":true,\
+\"config_file\":{config_file},\
+\"mode\":{},\
+\"chain_len\":{chain_len},\
+\"engine\":{},\
+\"resolved_engine\":{resolved},\
+\"dns_mode\":{},\
+\"upstream_dns\":{},\
+\"connect_timeout_ms\":{},\
+\"io_timeout_ms\":{},\
+\"quiet\":{},\
+\"insecure_tls\":{},\
+\"ca_cert\":{ca_cert},\
+\"proxies\":[{}]\
+}}",
+        quote_json(cfg.mode.as_str()),
+        quote_json(cfg.engine.as_str()),
+        quote_json(cfg.dns_mode.as_str()),
+        quote_json(&cfg.upstream_dns),
+        cfg.connect_timeout.as_millis(),
+        cfg.io_timeout.as_millis(),
+        cfg.quiet,
+        cfg.insecure_tls,
+        proxies_json.join(","),
+    )
+}
+
+fn print_check_config_text(
+    cfg: &Config,
+    loaded_path: Option<&Path>,
+    resolved_engine: Option<SelectedEngine>,
+) {
+    println!("Configuration valid");
+    match loaded_path {
+        Some(p) => println!("Config file  : {}", p.display()),
+        None => println!("Config file  : (none, CLI flags only)"),
+    }
+    match cfg.chain_len {
+        Some(n) => println!("Mode         : {} (chain_len={n})", cfg.mode.as_str()),
+        None => println!("Mode         : {}", cfg.mode.as_str()),
+    }
+    match resolved_engine {
+        Some(e) => println!(
+            "Engine       : {} (resolved: {})",
+            cfg.engine.as_str(),
+            e.as_str()
+        ),
+        None => println!(
+            "Engine       : {} (resolved: unavailable)",
+            cfg.engine.as_str()
+        ),
+    }
+    println!(
+        "DNS mode     : {} (upstream: {})",
+        cfg.dns_mode.as_str(),
+        cfg.upstream_dns
+    );
+    println!(
+        "Timeouts     : connect={}ms, io={}ms",
+        cfg.connect_timeout.as_millis(),
+        cfg.io_timeout.as_millis()
+    );
+    println!("Quiet        : {}", cfg.quiet);
+    match &cfg.ca_cert {
+        Some(p) => println!(
+            "TLS          : insecure={}, ca_cert={}",
+            cfg.insecure_tls,
+            p.display()
+        ),
+        None => println!("TLS          : insecure={}, ca_cert=none", cfg.insecure_tls),
+    }
+    println!("Proxies ({})  :", cfg.proxies.len());
+    for (idx, hop) in cfg.proxies.iter().enumerate() {
+        println!("  {}. {}", idx + 1, hop.display_addr());
+    }
+}
+
+fn run(cli: Cli) -> Result<i32> {
+    if cli.command.is_empty() {
+        return Err(RustyError::Config(
+            "no target command specified (e.g. `rustychains -p socks5://127.0.0.1:1080 -- curl https://ifconfig.me`)"
+                .to_string(),
+        ));
+    }
+
+    let (cfg, _loaded_path) = load_and_merge_config(&cli)?;
+
+    // Initialize tracing AFTER loading and merging config so `quiet = true` / `quiet_mode`
+    // from config files suppresses info/warn logs.
+    init_logging(cfg.quiet, cfg.verbose);
+
+    let selected = select_engine(cfg.engine)?;
+    let show_stats = cfg.stats;
+    let json_stats = cli.json;
+    let fake_ip_prefix = cfg.fake_ip_prefix_v4;
+    let stats = Stats::new();
+    let chain = ProxyChain::new(cfg, stats.clone());
+    let fake_ips = FakeIpTable::new(fake_ip_prefix);
+
+    let exit_code = run_engine(selected, &cli.command, chain, fake_ips)?;
+
+    if show_stats {
+        if json_stats {
+            stats.print_summary_json(selected.as_str());
+        } else {
+            stats.print_summary(selected.as_str());
+        }
+    }
+
+    Ok(exit_code)
+}
+
+fn default_log_level(quiet: bool, verbose: u8) -> &'static str {
+    if quiet {
+        "error"
+    } else {
+        match verbose {
+            0 => "warn",
+            1 => "info",
+            2 => "debug",
+            _ => "trace",
+        }
+    }
+}
+
+fn init_logging(quiet: bool, verbose: u8) {
+    let default_level = default_log_level(quiet, verbose);
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .compact()
+        .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_quiet_sets_error_log_level() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conf_path = dir.path().join("proxychains.conf");
+        std::fs::write(
+            &conf_path,
+            "dynamic_chain\nquiet_mode\n[ProxyList]\nsocks5 127.0.0.1 1080\n",
+        )
+        .expect("write conf");
+
+        let cli = Cli::try_parse_from([
+            "rustychains",
+            "-f",
+            conf_path.to_str().expect("utf8 path"),
+            "--check-config",
+        ])
+        .expect("parse cli");
+
+        let (cfg, loaded) = load_and_merge_config(&cli).expect("valid config");
+        assert_eq!(loaded.as_deref(), Some(conf_path.as_path()));
+        assert!(cfg.quiet);
+        assert_eq!(default_log_level(cfg.quiet, cfg.verbose), "error");
+    }
+
+    #[test]
+    fn check_config_json_output() {
+        let cli = Cli::try_parse_from([
+            "rustychains",
+            "-p",
+            "socks5://user:secret@127.0.0.1:1080",
+            "--check-config",
+            "--json",
+        ])
+        .expect("parse cli");
+        let (cfg, loaded) = load_and_merge_config(&cli).expect("valid config");
+        let json = format_check_config_json(&cfg, loaded.as_deref(), Some(SelectedEngine::Netns));
+        assert!(json.starts_with('{') && json.ends_with('}'));
+        assert!(json.contains("\"valid\":true"));
+        assert!(json.contains("\"proxies\":[\"socks5://127.0.0.1:1080\"]"));
+        assert!(!json.contains("secret"));
+    }
+}

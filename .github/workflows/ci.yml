@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-x86_64:
+    name: x86_64-unknown-linux-gnu (fmt, clippy, test, E2E)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --target x86_64-unknown-linux-gnu -- -D warnings
+
+      - name: Unit & integration tests
+        run: cargo test --workspace --target x86_64-unknown-linux-gnu
+
+      - name: Build release binary
+        run: ./scripts/build-release.sh --target x86_64-unknown-linux-gnu --out-dir dist
+
+      - name: Run black-box E2E suite
+        env:
+          RUSTYCHAINS_BIN: dist/rustychains-x86_64-unknown-linux-gnu
+        run: python3 tests/e2e_blackbox.py
+
+  linux-aarch64:
+    name: aarch64-unknown-linux-gnu (clippy, QEMU unit tests)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu
+      CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+      AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install aarch64 cross-toolchain and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu qemu-user
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-linux-gnu
+
+      - name: Clippy (aarch64-unknown-linux-gnu)
+        run: cargo clippy --workspace --all-targets --target aarch64-unknown-linux-gnu -- -D warnings
+
+      - name: Unit tests under QEMU
+        run: cargo test --workspace --lib --target aarch64-unknown-linux-gnu
+
+  android-aarch64:
+    name: aarch64-linux-android (clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-linux-android
+
+      - name: Configure Android NDK toolchain
+        run: |
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [[ -z "$NDK_ROOT" || ! -d "$NDK_ROOT" ]]; then
+            echo "Android NDK not found in runner environment" >&2
+            exit 1
+          fi
+          TOOLCHAIN_BIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "CC_aarch64_linux_android=$TOOLCHAIN_BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$TOOLCHAIN_BIN/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TOOLCHAIN_BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+
+      - name: Clippy (aarch64-linux-android)
+        run: cargo clippy --workspace --all-targets --target aarch64-linux-android -- -D warnings

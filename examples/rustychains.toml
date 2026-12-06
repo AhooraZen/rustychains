@@ -1,0 +1,27 @@
+# rustychains example configuration (TOML)
+# Default locations: ./rustychains.toml, ~/.config/rustychains/config.toml, /etc/rustychains.toml
+
+engine = "auto"            # auto | netns | ptrace | preload
+mode = "dynamic"           # strict | dynamic | random | round-robin | failover
+dns_mode = "fake-ip"       # fake-ip | proxy | system
+# upstream_dns = "1.1.1.1:53"
+# chain_len = 2
+connect_timeout_ms = 8000
+io_timeout_ms = 15000
+quiet = false
+insecure = false
+# ca_cert = "/etc/ssl/certs/corp-ca.pem"
+
+dead_threshold = 3
+dead_cooldown_secs = 30
+
+# Additional bypass rules (RFC 1918 + loopback are bypassed by default unless --no-local-bypass is passed)
+bypass = ["100.64.0.0/10"]
+bypass_domains = ["*.local", "*.lan", "*.internal.corp"]
+
+proxies = [
+  "socks5://127.0.0.1:1080",
+  # "http://user:pass@127.0.0.1:8080",
+  # "https://proxy.example.com:8443",
+  # "socks4a://127.0.0.1:1081",
+]

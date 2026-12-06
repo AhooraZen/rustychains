@@ -1,0 +1,811 @@
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::ffi::{CStr, CString};
+use std::mem;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::ptr;
+use std::sync::{Mutex, OnceLock};
+
+#[cfg(target_os = "android")]
+type GetNameInfoLen = libc::size_t;
+#[cfg(not(target_os = "android"))]
+type GetNameInfoLen = libc::socklen_t;
+
+const BRIDGE_TOKEN_LEN: usize = 16;
+
+/// Static, allocation-free, thread-safe IANA service-name-to-port table.
+/// Replaces unsynchronized `libc::getservbyname()` (glibc data race).
+const COMMON_SERVICES: &[(&str, u16)] = &[
+    ("ftp-data", 20),
+    ("ftp", 21),
+    ("ssh", 22),
+    ("telnet", 23),
+    ("smtp", 25),
+    ("whois", 43),
+    ("domain", 53),
+    ("tftp", 69),
+    ("gopher", 70),
+    ("http", 80),
+    ("www", 80),
+    ("www-http", 80),
+    ("kerberos", 88),
+    ("pop3", 110),
+    ("nntp", 119),
+    ("ntp", 123),
+    ("imap", 143),
+    ("snmp", 161),
+    ("snmptrap", 162),
+    ("bgp", 179),
+    ("irc", 194),
+    ("ldap", 389),
+    ("https", 443),
+    ("microsoft-ds", 445),
+    ("smtps", 465),
+    ("syslog", 514),
+    ("nntps", 563),
+    ("submission", 587),
+    ("ldaps", 636),
+    ("rsync", 873),
+    ("ftps-data", 989),
+    ("ftps", 990),
+    ("telnets", 992),
+    ("imaps", 993),
+    ("pop3s", 995),
+    ("socks", 1080),
+    ("openvpn", 1194),
+    ("mqtt", 1883),
+    ("nfs", 2049),
+    ("mysql", 3306),
+    ("xmpp-client", 5222),
+    ("xmpp-server", 5269),
+    ("postgres", 5432),
+    ("postgresql", 5432),
+    ("amqps", 5671),
+    ("amqp", 5672),
+    ("redis", 6379),
+    ("syslog-tls", 6514),
+    ("ircs", 6697),
+    ("http-alt", 8080),
+    ("http-proxy", 8080),
+    ("webcache", 8080),
+    ("https-alt", 8443),
+    ("secure-mqtt", 8883),
+    ("git", 9418),
+    ("memcached", 11211),
+    ("mongodb", 27017),
+];
+
+type ConnectFn =
+    unsafe extern "C" fn(libc::c_int, *const libc::sockaddr, libc::socklen_t) -> libc::c_int;
+type GetAddrInfoFn = unsafe extern "C" fn(
+    *const libc::c_char,
+    *const libc::c_char,
+    *const libc::addrinfo,
+    *mut *mut libc::addrinfo,
+) -> libc::c_int;
+type FreeAddrInfoFn = unsafe extern "C" fn(*mut libc::addrinfo);
+type GetNameInfoFn = unsafe extern "C" fn(
+    *const libc::sockaddr,
+    libc::socklen_t,
+    *mut libc::c_char,
+    GetNameInfoLen,
+    *mut libc::c_char,
+    GetNameInfoLen,
+    libc::c_int,
+) -> libc::c_int;
+
+thread_local! {
+    static IN_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+static OWN_ADDRINFOS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+
+// Cached libc function pointers (resolved once via RTLD_NEXT instead of per-syscall dlsym!)
+static REAL_CONNECT: OnceLock<Option<ConnectFn>> = OnceLock::new();
+static REAL_GETADDRINFO: OnceLock<Option<GetAddrInfoFn>> = OnceLock::new();
+static REAL_FREEADDRINFO: OnceLock<Option<FreeAddrInfoFn>> = OnceLock::new();
+static REAL_GETNAMEINFO: OnceLock<Option<GetNameInfoFn>> = OnceLock::new();
+
+// Cached environment configuration
+static BRIDGE_PORT_V4: OnceLock<Option<u16>> = OnceLock::new();
+static BRIDGE_PORT_V6: OnceLock<Option<u16>> = OnceLock::new();
+static BRIDGE_TOKEN: OnceLock<Option<[u8; BRIDGE_TOKEN_LEN]>> = OnceLock::new();
+static IPC_PATH_C: OnceLock<Option<CString>> = OnceLock::new();
+
+#[inline]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    #[cfg(target_os = "android")]
+    {
+        // SAFETY: Bionic exposes thread-local errno via `__errno()`.
+        unsafe { libc::__errno() }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        // SAFETY: glibc/musl expose thread-local errno via `__errno_location()`.
+        unsafe { libc::__errno_location() }
+    }
+}
+
+struct HookGuard;
+impl HookGuard {
+    #[inline]
+    fn enter() -> Option<Self> {
+        IN_HOOK.with(|flag| {
+            if flag.get() {
+                None
+            } else {
+                flag.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+impl Drop for HookGuard {
+    #[inline]
+    fn drop(&mut self) {
+        IN_HOOK.with(|flag| flag.set(false));
+    }
+}
+
+/// RAII wrapper so raw Unix IPC file descriptors never leak on early returns.
+struct FdGuard(libc::c_int);
+impl Drop for FdGuard {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            // SAFETY: closing our exclusively owned socket fd.
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+}
+
+unsafe fn dlsym_next<T>(symbol: &[u8]) -> Option<T> {
+    // SAFETY: `symbol` is NUL-terminated; RTLD_NEXT resolves the next symbol in load order.
+    let ptr = unsafe { libc::dlsym(libc::RTLD_NEXT, symbol.as_ptr().cast()) };
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: caller ensures `T` matches the C function pointer signature of `symbol`.
+        Some(unsafe { mem::transmute_copy::<*mut libc::c_void, T>(&ptr) })
+    }
+}
+
+#[inline]
+fn real_connect_fn() -> Option<ConnectFn> {
+    *REAL_CONNECT.get_or_init(|| unsafe { dlsym_next::<ConnectFn>(b"connect\0") })
+}
+
+#[inline]
+fn real_getaddrinfo_fn() -> Option<GetAddrInfoFn> {
+    *REAL_GETADDRINFO.get_or_init(|| unsafe { dlsym_next::<GetAddrInfoFn>(b"getaddrinfo\0") })
+}
+
+#[inline]
+fn real_freeaddrinfo_fn() -> Option<FreeAddrInfoFn> {
+    *REAL_FREEADDRINFO.get_or_init(|| unsafe { dlsym_next::<FreeAddrInfoFn>(b"freeaddrinfo\0") })
+}
+
+#[inline]
+fn real_getnameinfo_fn() -> Option<GetNameInfoFn> {
+    *REAL_GETNAMEINFO.get_or_init(|| unsafe { dlsym_next::<GetNameInfoFn>(b"getnameinfo\0") })
+}
+
+#[inline]
+fn parse_nonzero_port(raw: &str) -> Option<u16> {
+    raw.parse::<u16>().ok().filter(|&p| p != 0)
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_hex_token(raw: &str) -> Option<[u8; BRIDGE_TOKEN_LEN]> {
+    let (pairs, rem) = raw.as_bytes().as_chunks::<2>();
+    if !rem.is_empty() || pairs.len() != BRIDGE_TOKEN_LEN {
+        return None;
+    }
+    let mut out = [0u8; BRIDGE_TOKEN_LEN];
+    for (dst, &[hi_b, lo_b]) in out.iter_mut().zip(pairs) {
+        let hi = hex_nibble(hi_b)?;
+        let lo = hex_nibble(lo_b)?;
+        *dst = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+#[inline]
+fn bridge_port_v4() -> Option<u16> {
+    *BRIDGE_PORT_V4.get_or_init(|| {
+        std::env::var("RUSTYCHAINS_BRIDGE_PORT")
+            .ok()
+            .and_then(|v| parse_nonzero_port(&v))
+    })
+}
+
+#[inline]
+fn bridge_port_v6() -> Option<u16> {
+    *BRIDGE_PORT_V6.get_or_init(|| {
+        std::env::var("RUSTYCHAINS_BRIDGE_PORT_V6")
+            .ok()
+            .and_then(|v| parse_nonzero_port(&v))
+    })
+}
+
+#[inline]
+fn bridge_token() -> Option<[u8; BRIDGE_TOKEN_LEN]> {
+    *BRIDGE_TOKEN.get_or_init(|| {
+        std::env::var("RUSTYCHAINS_BRIDGE_TOKEN")
+            .ok()
+            .and_then(|v| parse_hex_token(&v))
+    })
+}
+
+#[inline]
+fn ipc_path_c() -> Option<&'static CString> {
+    IPC_PATH_C
+        .get_or_init(|| {
+            std::env::var("RUSTYCHAINS_IPC_PATH")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .and_then(|v| CString::new(v).ok())
+        })
+        .as_ref()
+}
+
+/// Intercepts `connect()` for TCP IPv4/IPv6 non-loopback sockets and redirects through the
+/// parent's transparent local TCP bridge with a zero-allocation stack `[16-byte token | RC01]` header.
+///
+/// # Safety
+/// Follows the POSIX `connect(2)` ABI contract for valid pointers and `addrlen`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn connect(
+    sockfd: libc::c_int,
+    addr: *const libc::sockaddr,
+    addrlen: libc::socklen_t,
+) -> libc::c_int {
+    let Some(real_connect) = real_connect_fn() else {
+        return -1;
+    };
+
+    let Some(_guard) = HookGuard::enter() else {
+        return unsafe { real_connect(sockfd, addr, addrlen) };
+    };
+
+    if addr.is_null() || (addrlen as usize) < mem::size_of::<libc::sockaddr_in>() {
+        return unsafe { real_connect(sockfd, addr, addrlen) };
+    }
+
+    let mut sock_type: libc::c_int = 0;
+    let mut opt_len = mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            sockfd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&raw mut sock_type).cast(),
+            &raw mut opt_len,
+        )
+    };
+    if rc != 0 || sock_type != libc::SOCK_STREAM {
+        return unsafe { real_connect(sockfd, addr, addrlen) };
+    }
+
+    let mut header = [0u8; BRIDGE_TOKEN_LEN + 23];
+    header[BRIDGE_TOKEN_LEN..BRIDGE_TOKEN_LEN + 4].copy_from_slice(b"RC01");
+
+    let family = unsafe { ptr::read_unaligned(&raw const (*addr).sa_family) as libc::c_int };
+    let (header_len, is_v6) = match family {
+        libc::AF_INET => {
+            // SAFETY: addrlen >= size_of::<sockaddr_in>() verified above; read_unaligned avoids UB.
+            let sa: libc::sockaddr_in = unsafe { ptr::read_unaligned(addr.cast()) };
+            let ip = Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+            if ip.is_loopback() || ip.is_unspecified() {
+                return unsafe { real_connect(sockfd, addr, addrlen) };
+            }
+            let port = u16::from_be(sa.sin_port);
+            header[BRIDGE_TOKEN_LEN + 4] = 1; // IPv4
+            header[BRIDGE_TOKEN_LEN + 5..BRIDGE_TOKEN_LEN + 9].copy_from_slice(&ip.octets());
+            header[BRIDGE_TOKEN_LEN + 9..BRIDGE_TOKEN_LEN + 11]
+                .copy_from_slice(&port.to_be_bytes());
+            (BRIDGE_TOKEN_LEN + 11, false)
+        }
+        libc::AF_INET6 => {
+            if (addrlen as usize) < mem::size_of::<libc::sockaddr_in6>() {
+                return unsafe { real_connect(sockfd, addr, addrlen) };
+            }
+            // SAFETY: addrlen >= size_of::<sockaddr_in6>() verified above; read_unaligned avoids UB.
+            let sa: libc::sockaddr_in6 = unsafe { ptr::read_unaligned(addr.cast()) };
+            let ip = Ipv6Addr::from(sa.sin6_addr.s6_addr);
+            if ip.is_loopback() || ip.is_unspecified() {
+                return unsafe { real_connect(sockfd, addr, addrlen) };
+            }
+            let port = u16::from_be(sa.sin6_port);
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                if v4.is_loopback() || v4.is_unspecified() {
+                    return unsafe { real_connect(sockfd, addr, addrlen) };
+                }
+                header[BRIDGE_TOKEN_LEN + 4] = 1;
+                header[BRIDGE_TOKEN_LEN + 5..BRIDGE_TOKEN_LEN + 9].copy_from_slice(&v4.octets());
+                header[BRIDGE_TOKEN_LEN + 9..BRIDGE_TOKEN_LEN + 11]
+                    .copy_from_slice(&port.to_be_bytes());
+                (BRIDGE_TOKEN_LEN + 11, true)
+            } else {
+                header[BRIDGE_TOKEN_LEN + 4] = 4; // IPv6
+                header[BRIDGE_TOKEN_LEN + 5..BRIDGE_TOKEN_LEN + 21].copy_from_slice(&ip.octets());
+                header[BRIDGE_TOKEN_LEN + 21..BRIDGE_TOKEN_LEN + 23]
+                    .copy_from_slice(&port.to_be_bytes());
+                (BRIDGE_TOKEN_LEN + 23, true)
+            }
+        }
+        _ => return unsafe { real_connect(sockfd, addr, addrlen) },
+    };
+
+    let Some(bridge_port) = (if is_v6 {
+        bridge_port_v6()
+    } else {
+        bridge_port_v4()
+    }) else {
+        unsafe {
+            *errno_ptr() = if is_v6 {
+                libc::ENETUNREACH
+            } else {
+                libc::ECONNREFUSED
+            };
+        }
+        return -1;
+    };
+
+    let Some(token) = bridge_token() else {
+        unsafe {
+            *errno_ptr() = libc::ECONNREFUSED;
+        }
+        return -1;
+    };
+    header[..BRIDGE_TOKEN_LEN].copy_from_slice(&token);
+
+    let orig_flags = unsafe { libc::fcntl(sockfd, libc::F_GETFL) };
+    let was_nonblock = orig_flags >= 0 && (orig_flags & libc::O_NONBLOCK) != 0;
+    if was_nonblock {
+        unsafe {
+            libc::fcntl(sockfd, libc::F_SETFL, orig_flags & !libc::O_NONBLOCK);
+        }
+    }
+
+    let connect_res = if is_v6 {
+        let mut bridge_sa: libc::sockaddr_in6 = unsafe { mem::zeroed() };
+        bridge_sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+        bridge_sa.sin6_port = bridge_port.to_be();
+        bridge_sa.sin6_addr.s6_addr = Ipv6Addr::LOCALHOST.octets();
+        unsafe {
+            real_connect(
+                sockfd,
+                (&raw const bridge_sa).cast(),
+                mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+            )
+        }
+    } else {
+        let mut bridge_sa: libc::sockaddr_in = unsafe { mem::zeroed() };
+        bridge_sa.sin_family = libc::AF_INET as libc::sa_family_t;
+        bridge_sa.sin_port = bridge_port.to_be();
+        bridge_sa.sin_addr.s_addr = u32::from(Ipv4Addr::LOCALHOST).to_be();
+        unsafe {
+            real_connect(
+                sockfd,
+                (&raw const bridge_sa).cast(),
+                mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        }
+    };
+
+    if connect_res != 0 {
+        if was_nonblock {
+            unsafe { libc::fcntl(sockfd, libc::F_SETFL, orig_flags) };
+        }
+        return connect_res;
+    }
+
+    let written = write_all_fd(sockfd, &header[..header_len]);
+    let mut ack = [0u8; 1];
+    let ack_ok = written && read_exact_fd(sockfd, &mut ack) && ack[0] == 0x00;
+
+    if was_nonblock {
+        unsafe { libc::fcntl(sockfd, libc::F_SETFL, orig_flags) };
+    }
+
+    if !ack_ok {
+        unsafe {
+            *errno_ptr() = libc::ECONNREFUSED;
+        }
+        return -1;
+    }
+
+    0
+}
+
+/// Intercepts `getaddrinfo()` and resolves hostnames via the parent's Fake-IP IPC server
+/// so zero DNS packets leak to the host resolver (or Android's `/dev/socket/dnsproxyd`).
+///
+/// # Safety
+/// Follows the POSIX `getaddrinfo(3)` ABI contract for valid C strings and output pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getaddrinfo(
+    node: *const libc::c_char,
+    service: *const libc::c_char,
+    hints: *const libc::addrinfo,
+    res: *mut *mut libc::addrinfo,
+) -> libc::c_int {
+    let Some(real_gai) = real_getaddrinfo_fn() else {
+        return libc::EAI_FAIL;
+    };
+
+    let Some(_guard) = HookGuard::enter() else {
+        return unsafe { real_gai(node, service, hints, res) };
+    };
+
+    if node.is_null() || res.is_null() {
+        return unsafe { real_gai(node, service, hints, res) };
+    }
+
+    let node_str = unsafe { CStr::from_ptr(node) }.to_string_lossy();
+    if node_str.eq_ignore_ascii_case("localhost")
+        || node_str.parse::<Ipv4Addr>().is_ok()
+        || node_str.parse::<Ipv6Addr>().is_ok()
+    {
+        return unsafe { real_gai(node, service, hints, res) };
+    }
+    if !hints.is_null() && (unsafe { (*hints).ai_flags } & libc::AI_NUMERICHOST) != 0 {
+        return unsafe { real_gai(node, service, hints, res) };
+    }
+
+    let want_family = if hints.is_null() {
+        libc::AF_UNSPEC
+    } else {
+        unsafe { (*hints).ai_family }
+    };
+    let want_v6 = want_family == libc::AF_INET6;
+
+    let Some(fake_ip) = query_ipc_fake_ip(&node_str, want_v6) else {
+        return libc::EAI_FAIL;
+    };
+
+    let port = resolve_service_port(service);
+    let socktype = if !hints.is_null() && unsafe { (*hints).ai_socktype } != 0 {
+        unsafe { (*hints).ai_socktype }
+    } else {
+        libc::SOCK_STREAM
+    };
+    let protocol = if !hints.is_null() && unsafe { (*hints).ai_protocol } != 0 {
+        unsafe { (*hints).ai_protocol }
+    } else if socktype == libc::SOCK_DGRAM {
+        libc::IPPROTO_UDP
+    } else {
+        libc::IPPROTO_TCP
+    };
+
+    let ai_ptr = alloc_addrinfo(fake_ip, port, socktype, protocol);
+    if ai_ptr.is_null() {
+        return libc::EAI_MEMORY;
+    }
+
+    if let Ok(mut guard) = OWN_ADDRINFOS.lock() {
+        guard
+            .get_or_insert_with(HashSet::new)
+            .insert(ai_ptr as usize);
+    }
+    unsafe {
+        *res = ai_ptr;
+    }
+    0
+}
+
+/// # Safety
+/// `res` must be null or a pointer previously returned by `getaddrinfo`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn freeaddrinfo(res: *mut libc::addrinfo) {
+    if res.is_null() {
+        return;
+    }
+    let is_ours = OWN_ADDRINFOS
+        .lock()
+        .ok()
+        .and_then(|mut g| g.as_mut().map(|set| set.remove(&(res as usize))))
+        .unwrap_or(false);
+
+    if is_ours {
+        unsafe {
+            let ai = Box::from_raw(res);
+            if !ai.ai_addr.is_null() {
+                libc::free(ai.ai_addr.cast());
+            }
+        }
+        return;
+    }
+
+    if let Some(real_free) = real_freeaddrinfo_fn() {
+        unsafe { real_free(res) };
+    }
+}
+
+/// # Safety
+/// Follows the POSIX/Bionic `getnameinfo(3)` ABI contract for valid buffers and lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn getnameinfo(
+    sa: *const libc::sockaddr,
+    salen: libc::socklen_t,
+    host: *mut libc::c_char,
+    hostlen: GetNameInfoLen,
+    serv: *mut libc::c_char,
+    servlen: GetNameInfoLen,
+    flags: libc::c_int,
+) -> libc::c_int {
+    let Some(real_gni) = real_getnameinfo_fn() else {
+        return libc::EAI_FAIL;
+    };
+    unsafe {
+        real_gni(
+            sa,
+            salen,
+            host,
+            hostlen,
+            serv,
+            servlen,
+            flags | libc::NI_NUMERICHOST,
+        )
+    }
+}
+
+enum FakeIpResp {
+    V4([u8; 4]),
+    V6([u8; 16]),
+}
+
+fn query_ipc_fake_ip(host: &str, want_v6: bool) -> Option<FakeIpResp> {
+    let c_path = ipc_path_c()?;
+    let token = bridge_token()?;
+    let real_connect = real_connect_fn()?;
+
+    let name_bytes = host.as_bytes();
+    let name_len = u16::try_from(name_bytes.len()).ok()?;
+
+    // SAFETY: opening a Unix domain socket; FdGuard guarantees close on every exit path.
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if raw_fd < 0 {
+        return None;
+    }
+    let fd = FdGuard(raw_fd);
+
+    let mut addr: libc::sockaddr_un = unsafe { mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let path_bytes = c_path.as_bytes_with_nul();
+    if path_bytes.len() > addr.sun_path.len() {
+        return None;
+    }
+    // SAFETY: non-overlapping copy of NUL-terminated path into sun_path (avoids c_char cast lints on aarch64).
+    unsafe {
+        ptr::copy_nonoverlapping(
+            path_bytes.as_ptr().cast::<libc::c_char>(),
+            addr.sun_path.as_mut_ptr(),
+            path_bytes.len(),
+        );
+    }
+
+    let rc = unsafe {
+        real_connect(
+            fd.0,
+            (&raw const addr).cast(),
+            mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+
+    let mut req = Vec::with_capacity(BRIDGE_TOKEN_LEN + 4 + name_bytes.len());
+    req.extend_from_slice(&token);
+    req.push(1u8); // op = resolve
+    req.push(u8::from(want_v6));
+    req.extend_from_slice(&name_len.to_be_bytes());
+    req.extend_from_slice(name_bytes);
+
+    if !write_all_fd(fd.0, &req) {
+        return None;
+    }
+
+    let mut hdr = [0u8; 2];
+    if !read_exact_fd(fd.0, &mut hdr) || hdr[0] != 0 {
+        return None;
+    }
+
+    match hdr[1] {
+        1 => {
+            let mut b = [0u8; 4];
+            read_exact_fd(fd.0, &mut b).then_some(FakeIpResp::V4(b))
+        }
+        4 => {
+            let mut b = [0u8; 16];
+            read_exact_fd(fd.0, &mut b).then_some(FakeIpResp::V6(b))
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn lookup_service_port(name: &str) -> u16 {
+    if let Ok(port) = name.parse::<u16>() {
+        return port;
+    }
+    COMMON_SERVICES
+        .iter()
+        .find(|&&(svc, _)| svc.eq_ignore_ascii_case(name))
+        .map_or(0, |&(_, port)| port)
+}
+
+fn resolve_service_port(service: *const libc::c_char) -> u16 {
+    if service.is_null() {
+        return 0;
+    }
+    // SAFETY: caller guarantees `service` is a valid NUL-terminated C string when non-null.
+    let Ok(s) = unsafe { CStr::from_ptr(service) }.to_str() else {
+        return 0;
+    };
+    lookup_service_port(s)
+}
+
+fn alloc_addrinfo(
+    ip: FakeIpResp,
+    port: u16,
+    socktype: libc::c_int,
+    protocol: libc::c_int,
+) -> *mut libc::addrinfo {
+    let (family, addr_ptr, addr_len) = match ip {
+        FakeIpResp::V4(octets) => {
+            let sz = mem::size_of::<libc::sockaddr_in>();
+            // SAFETY: allocating zeroed sockaddr_in via libc::calloc.
+            let p = unsafe { libc::calloc(1, sz) }.cast::<libc::sockaddr_in>();
+            if p.is_null() {
+                return ptr::null_mut();
+            }
+            unsafe {
+                (*p).sin_family = libc::AF_INET as libc::sa_family_t;
+                (*p).sin_port = port.to_be();
+                (*p).sin_addr.s_addr = u32::from_ne_bytes(octets);
+            }
+            (
+                libc::AF_INET,
+                p.cast::<libc::sockaddr>(),
+                sz as libc::socklen_t,
+            )
+        }
+        FakeIpResp::V6(octets) => {
+            let sz = mem::size_of::<libc::sockaddr_in6>();
+            // SAFETY: allocating zeroed sockaddr_in6 via libc::calloc.
+            let p = unsafe { libc::calloc(1, sz) }.cast::<libc::sockaddr_in6>();
+            if p.is_null() {
+                return ptr::null_mut();
+            }
+            unsafe {
+                (*p).sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                (*p).sin6_port = port.to_be();
+                (*p).sin6_addr.s6_addr = octets;
+            }
+            (
+                libc::AF_INET6,
+                p.cast::<libc::sockaddr>(),
+                sz as libc::socklen_t,
+            )
+        }
+    };
+
+    let ai = Box::new(libc::addrinfo {
+        ai_flags: 0,
+        ai_family: family,
+        ai_socktype: socktype,
+        ai_protocol: protocol,
+        ai_addrlen: addr_len,
+        ai_addr: addr_ptr,
+        ai_canonname: ptr::null_mut(),
+        ai_next: ptr::null_mut(),
+    });
+    Box::into_raw(ai)
+}
+
+fn write_all_fd(fd: libc::c_int, mut data: &[u8]) -> bool {
+    while !data.is_empty() {
+        // SAFETY: writing valid slice to open fd.
+        let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+        if n < 0 {
+            let err = unsafe { *errno_ptr() };
+            if err == libc::EINTR {
+                continue;
+            }
+            return false;
+        }
+        if n == 0 {
+            return false;
+        }
+        data = &data[n as usize..];
+    }
+    true
+}
+
+fn read_exact_fd(fd: libc::c_int, mut buf: &mut [u8]) -> bool {
+    while !buf.is_empty() {
+        // SAFETY: reading into valid mutable slice from open fd.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let err = unsafe { *errno_ptr() };
+            if err == libc::EINTR {
+                continue;
+            }
+            return false;
+        }
+        if n == 0 {
+            return false;
+        }
+        buf = &mut buf[n as usize..];
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_nonzero_port_rejects_zero_and_invalid() {
+        assert_eq!(parse_nonzero_port("0"), None);
+        assert_eq!(parse_nonzero_port(""), None);
+        assert_eq!(parse_nonzero_port("abc"), None);
+        assert_eq!(parse_nonzero_port("65536"), None);
+        assert_eq!(parse_nonzero_port("1080"), Some(1080));
+        assert_eq!(parse_nonzero_port("65535"), Some(65535));
+    }
+
+    #[test]
+    fn parse_hex_token_accepts_valid_32_hex_and_rejects_bad() {
+        let valid = "0123456789abcdefABCDEF0123456789";
+        let parsed = parse_hex_token(valid);
+        assert_eq!(
+            parsed,
+            Some([
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45,
+                0x67, 0x89,
+            ])
+        );
+        assert_eq!(parse_hex_token(""), None);
+        assert_eq!(parse_hex_token("0123456789abcdef"), None);
+        assert_eq!(parse_hex_token("0123456789abcdef0123456789abcdef00"), None);
+        assert_eq!(parse_hex_token("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), None);
+    }
+
+    #[test]
+    fn lookup_service_port_covers_iana_and_numeric() {
+        assert_eq!(lookup_service_port("8080"), 8080);
+        assert_eq!(lookup_service_port("http"), 80);
+        assert_eq!(lookup_service_port("HTTPS"), 443);
+        assert_eq!(lookup_service_port("www"), 80);
+        assert_eq!(lookup_service_port("http-alt"), 8080);
+        assert_eq!(lookup_service_port("ssh"), 22);
+        assert_eq!(lookup_service_port("domain"), 53);
+        assert_eq!(lookup_service_port("smtps"), 465);
+        assert_eq!(lookup_service_port("submission"), 587);
+        assert_eq!(lookup_service_port("git"), 9418);
+        assert_eq!(lookup_service_port("postgres"), 5432);
+        assert_eq!(lookup_service_port("postgresql"), 5432);
+        assert_eq!(lookup_service_port("telnet"), 23);
+        assert_eq!(lookup_service_port("tftp"), 69);
+        assert_eq!(lookup_service_port("unknown-service-xyz"), 0);
+    }
+
+    #[test]
+    fn resolve_service_port_handles_null() {
+        assert_eq!(resolve_service_port(ptr::null()), 0);
+    }
+}

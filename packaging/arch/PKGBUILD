@@ -1,0 +1,62 @@
+pkgname=rustychains
+pkgver=0.4.0
+pkgrel=1
+pkgdesc="Next-generation, zero-leak Linux/Android proxychainer with hybrid netns/ptrace/preload engines"
+arch=('x86_64' 'aarch64')
+url="https://github.com/OWNER/rustychains"
+license=('BSD-3-Clause')
+depends=('glibc' 'libgcc')
+makedepends=('cargo')
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  local _host
+  _host="$(rustc -vV | sed -n 's/^host: //p')"
+
+  if [[ "$(uname -m)" == "aarch64" ]]; then
+    unset CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
+    unset CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER
+  fi
+
+  cargo build --frozen --release --target "$_host" -p rustychains-preload
+  export RUSTYCHAINS_PRELOAD_SO="$PWD/target/$_host/release/librustychains_preload.so"
+  cargo build --frozen --release --target "$_host" -p rustychains
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  local _host
+  _host="$(rustc -vV | sed -n 's/^host: //p')"
+
+  if [[ "$(uname -m)" == "aarch64" ]]; then
+    unset CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
+    unset CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER
+  fi
+
+  export RUSTYCHAINS_PRELOAD_SO="$PWD/target/$_host/release/librustychains_preload.so"
+  cargo test --frozen --target "$_host" --lib
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  local _host
+  _host="$(rustc -vV | sed -n 's/^host: //p')"
+
+  install -Dm755 "target/$_host/release/rustychains" "$pkgdir/usr/bin/rustychains"
+  for f in LICENSE LICENSE-MIT LICENSE-APACHE; do
+    [[ -f "$f" ]] && install -Dm644 "$f" "$pkgdir/usr/share/licenses/$pkgname/$f"
+  done
+}

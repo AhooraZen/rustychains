@@ -1,0 +1,12 @@
+[package]
+name = "rustychains-preload"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "rustychains_preload"
+crate-type = ["cdylib"]
+
+[dependencies]
+libc = "0.2"
