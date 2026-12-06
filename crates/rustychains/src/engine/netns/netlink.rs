@@ -103,6 +103,7 @@ impl NetlinkSocket {
         // SAFETY: `raw` is a newly created valid fd.
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
 
+        // SAFETY: `sockaddr_nl` is a POD C struct where all-zeroes is a valid initial state.
         let mut addr: libc::sockaddr_nl = unsafe { mem::zeroed() };
         addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
         // SAFETY: binding our newly created netlink socket to kernel PID 0.
@@ -241,29 +242,52 @@ impl NetlinkSocket {
     }
 
     fn send_and_ack(&self, msg: &[u8], ignore_eexist: bool) -> Result<()> {
-        // SAFETY: sending a valid netlink message buffer on our open netlink fd.
-        let sent = unsafe { libc::send(self.fd.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) };
-        if sent < 0 {
-            return Err(RustyError::Namespace(format!(
-                "netlink send failed: {}",
-                std::io::Error::last_os_error()
-            )));
+        if msg.len() < mem::size_of::<NlMsgHdr>() {
+            return Err(RustyError::Namespace(
+                "netlink request shorter than header".to_string(),
+            ));
+        }
+        let expected_seq = u32::from_ne_bytes([msg[8], msg[9], msg[10], msg[11]]);
+
+        loop {
+            // SAFETY: sending a valid netlink message buffer on our open netlink fd.
+            let sent =
+                unsafe { libc::send(self.fd.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) };
+            if sent < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(RustyError::Namespace(format!("netlink send failed: {err}")));
+            }
+            break;
         }
 
         let mut resp = [0u8; 4096];
-        // SAFETY: receiving netlink ack into stack buffer.
-        let n = unsafe { libc::recv(self.fd.as_raw_fd(), resp.as_mut_ptr().cast(), resp.len(), 0) };
-        if n < 0 {
-            return Err(RustyError::Namespace(format!(
-                "netlink recv failed: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        let n = n as usize;
+        let n = loop {
+            // SAFETY: receiving netlink ack into stack buffer.
+            let n =
+                unsafe { libc::recv(self.fd.as_raw_fd(), resp.as_mut_ptr().cast(), resp.len(), 0) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(RustyError::Namespace(format!("netlink recv failed: {err}")));
+            }
+            break n as usize;
+        };
         if n < mem::size_of::<NlMsgHdr>() + 4 {
             return Err(RustyError::Namespace(
                 "truncated netlink ack response".to_string(),
             ));
+        }
+
+        let resp_seq = u32::from_ne_bytes([resp[8], resp[9], resp[10], resp[11]]);
+        if resp_seq != expected_seq {
+            return Err(RustyError::Namespace(format!(
+                "netlink ack sequence mismatch: expected {expected_seq}, got {resp_seq}"
+            )));
         }
 
         let msg_type = u16::from_ne_bytes([resp[4], resp[5]]);

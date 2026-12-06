@@ -5,10 +5,11 @@ use nix::sys::socket::{
     sendmsg, socketpair,
 };
 use std::ffi::CString;
-use std::fs;
-use std::io::{IoSlice, IoSliceMut};
+use std::fs::{self, OpenOptions};
+use std::io::{IoSlice, IoSliceMut, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::ptr;
 
@@ -24,6 +25,7 @@ pub const TUN_FALLBACK_MTU: u32 = 1_500;
 /// to prevent DNS leaks on Linux (systemd-resolved, nscd, Avahi) and Android (netd dnsproxyd, mdnsd).
 pub const DNS_DAEMON_SOCKETS: &[&str] = &[
     "/run/systemd/resolve/io.systemd.Resolve",
+    "/run/systemd/resolve/io.systemd.Resolve.Monitor",
     "/var/run/nscd/socket",
     "/dev/socket/dnsproxyd",
     "/dev/socket/mdnsd",
@@ -56,6 +58,47 @@ fn find_tun_device_path() -> Option<&'static str> {
         .find(|p| Path::new(p).exists())
 }
 
+fn waitpid_eintr(pid: libc::pid_t, status: &mut libc::c_int, options: libc::c_int) -> libc::pid_t {
+    loop {
+        // SAFETY: `status` is a valid mutable pointer to `c_int`.
+        let rc = unsafe { libc::waitpid(pid, status, options) };
+        if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return rc;
+    }
+}
+
+fn read_eintr(fd: RawFd, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        // SAFETY: `buf` is a valid mutable slice for `buf.len()` bytes.
+        let rc = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(rc as usize);
+    }
+}
+
+fn write_eintr(fd: RawFd, buf: &[u8]) -> std::io::Result<usize> {
+    loop {
+        // SAFETY: `buf` is a valid slice for `buf.len()` bytes.
+        let rc = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(rc as usize);
+    }
+}
+
 /// Handle returned to the parent process after forking the isolated namespace child.
 pub struct IsolatedChild {
     pub child_pid: libc::pid_t,
@@ -68,14 +111,8 @@ impl IsolatedChild {
     /// Signals the isolated child that the host userspace network stack is ready so it can `execvp`.
     pub fn release_to_exec(self) -> Result<(libc::pid_t, OwnedFd, usize)> {
         let ready = *b"R";
-        // SAFETY: `ready_sock` is a valid connected Unix socket fd.
-        let rc = unsafe {
-            libc::write(
-                self.ready_sock.as_raw_fd(),
-                ready.as_ptr().cast(),
-                ready.len(),
-            )
-        };
+        let rc = write_eintr(self.ready_sock.as_raw_fd(), &ready)
+            .map_err(|e| RustyError::Namespace(format!("failed to send READY signal: {e}")))?;
         if rc != 1 {
             return Err(RustyError::Namespace(
                 "failed to send READY signal to isolated child".to_string(),
@@ -106,13 +143,17 @@ pub fn probe_netns_available() -> (bool, String) {
     }
     if pid == 0 {
         let rc = (|| -> std::result::Result<(), i32> {
+            // SAFETY: geteuid() is always safe and has no preconditions.
             let uid = unsafe { libc::geteuid() };
+            // SAFETY: getegid() is always safe and has no preconditions.
             let gid = unsafe { libc::getegid() };
+            // SAFETY: unshare() in freshly forked probe child.
             let unshare_rc = unsafe {
                 libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWNS)
             };
             if unshare_rc != 0 {
                 if uid == 0 {
+                    // SAFETY: unshare() fallback in freshly forked probe child when uid == 0.
                     if unsafe { libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWNS) } != 0 {
                         return Err(1);
                     }
@@ -121,8 +162,11 @@ pub fn probe_netns_available() -> (bool, String) {
                 }
             } else {
                 let _ = fs::write("/proc/self/setgroups", "deny\n");
-                let _ = fs::write("/proc/self/uid_map", format!("{uid} {uid} 1\n"));
-                let _ = fs::write("/proc/self/gid_map", format!("{gid} {gid} 1\n"));
+                if fs::write("/proc/self/uid_map", format!("{uid} {uid} 1\n")).is_err()
+                    || fs::write("/proc/self/gid_map", format!("{gid} {gid} 1\n")).is_err()
+                {
+                    return Err(1);
+                }
             }
             open_tun_device().map_err(|_| 2)?;
             Ok(())
@@ -136,8 +180,12 @@ pub fn probe_netns_available() -> (bool, String) {
     }
 
     let mut status: libc::c_int = 0;
-    // SAFETY: waiting on the probe child we just forked.
-    unsafe { libc::waitpid(pid, &raw mut status, 0) };
+    if waitpid_eintr(pid, &mut status, 0) < 0 {
+        return (
+            false,
+            format!("waitpid() failed: {}", std::io::Error::last_os_error()),
+        );
+    }
     if libc::WIFEXITED(status) {
         match libc::WEXITSTATUS(status) {
             0 => (true, format!("userns + netns + mountns + {tun_path} ready")),
@@ -215,8 +263,7 @@ pub fn spawn_isolated_child(command: &[String]) -> Result<IsolatedChild> {
         Ok(res) => res,
         Err(e) => {
             let mut status: libc::c_int = 0;
-            // SAFETY: reap failed child so no zombie survives.
-            unsafe { libc::waitpid(pid, &raw mut status, 0) };
+            let _ = waitpid_eintr(pid, &mut status, 0);
             return Err(e);
         }
     };
@@ -257,6 +304,7 @@ fn child_setup_and_exec(
         unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWNS) };
     if unshare_rc != 0 {
         if orig_uid == 0 {
+            // SAFETY: unshare() fallback in newly forked child when orig_uid == 0.
             let rc2 = unsafe { libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWNS) };
             if rc2 != 0 {
                 return Err(RustyError::Namespace(format!(
@@ -301,9 +349,7 @@ fn child_setup_and_exec(
     let _ = nl.add_default_route_v6(tun_idx);
 
     // 3. Bind-mount isolated resolv.conf & mask host DNS/mDNS Unix sockets.
-    if let Err(e) = mount_virtual_resolv_conf() {
-        eprintln!("[rustychains] warning: isolated resolv.conf setup skipped: {e}");
-    }
+    mount_virtual_resolv_conf()?;
 
     // 4. Pass `tun0` fd + negotiated MTU back to the parent over `SCM_RIGHTS`.
     send_tun_fd(&sock, tun_fd.as_raw_fd(), mtu)?;
@@ -311,8 +357,9 @@ fn child_setup_and_exec(
 
     // 5. Wait for parent to confirm the `smoltcp` stack is live before `execvp`.
     let mut ready = [0u8; 1];
-    // SAFETY: reading 1-byte readiness handshake from parent.
-    let n = unsafe { libc::read(sock.as_raw_fd(), ready.as_mut_ptr().cast(), 1) };
+    let n = read_eintr(sock.as_raw_fd(), &mut ready).map_err(|e| {
+        RustyError::Namespace(format!("failed reading READY signal from parent: {e}"))
+    })?;
     if n != 1 || ready[0] != b'R' {
         return Err(RustyError::Namespace(
             "parent closed control socket before becoming ready".to_string(),
@@ -414,11 +461,12 @@ fn mount_virtual_resolv_conf() -> Result<()> {
     // Mask host Unix-socket DNS/mDNS daemons (systemd-resolved, nscd, Android dnsproxyd/mdnsd,
     // Avahi) so resolvers fall back cleanly to `/etc/resolv.conf` inside our isolated netns.
     for sock_path in DNS_DAEMON_SOCKETS {
-        if Path::new(sock_path).exists()
-            && let Ok(c_dst) = CString::new(*sock_path)
-        {
+        if Path::new(sock_path).exists() {
+            let c_dst = CString::new(*sock_path).map_err(|_| {
+                RustyError::Namespace(format!("invalid DNS daemon socket path '{sock_path}'"))
+            })?;
             // SAFETY: bind-mounting /dev/null over Unix socket path inside private CLONE_NEWNS.
-            let _ = unsafe {
+            let rc = unsafe {
                 libc::mount(
                     c"/dev/null".as_ptr(),
                     c_dst.as_ptr(),
@@ -427,10 +475,16 @@ fn mount_virtual_resolv_conf() -> Result<()> {
                     ptr::null(),
                 )
             };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(RustyError::Namespace(format!(
+                    "failed to mask DNS daemon socket '{sock_path}' with /dev/null: {err} (errno={})",
+                    err.raw_os_error().unwrap_or_default()
+                )));
+            }
         }
     }
 
-    let pid = std::process::id();
     let tmp_dir = std::env::var("XDG_RUNTIME_DIR")
         .or_else(|_| std::env::var("TMPDIR"))
         .or_else(|_| std::env::var("PREFIX").map(|p| format!("{p}/tmp")))
@@ -448,14 +502,50 @@ fn mount_virtual_resolv_conf() -> Result<()> {
         })
         .ok_or_else(|| RustyError::Namespace("no writable temp directory found".to_string()))?;
 
-    let src_path = format!("{tmp_dir}/rustychains-resolv-{pid}.conf");
     let content = format!(
         "# Generated by rustychains (isolated netns)\nnameserver {TUN_GATEWAY_V4}\noptions edns0\n"
     );
-    fs::write(&src_path, content)
-        .map_err(|e| RustyError::Namespace(format!("failed to write temp resolv.conf: {e}")))?;
+    let mut created_path: Option<String> = None;
+    let mut created_file = None;
+    for _ in 0..16 {
+        let suffix = rand::random::<u64>();
+        let candidate = format!("{tmp_dir}/rustychains-resolv-{suffix:016x}.conf");
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created_path = Some(candidate);
+                created_file = Some(file);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(RustyError::Namespace(format!(
+                    "failed to create temp resolv.conf '{candidate}': {e}"
+                )));
+            }
+        }
+    }
+    let src_path = created_path.ok_or_else(|| {
+        RustyError::Namespace("failed to allocate unique temp resolv.conf path".to_string())
+    })?;
+    let mut file = created_file.ok_or_else(|| {
+        RustyError::Namespace("failed to open unique temp resolv.conf".to_string())
+    })?;
+    if let Err(e) = file.write_all(content.as_bytes()) {
+        let _ = fs::remove_file(&src_path);
+        return Err(RustyError::Namespace(format!(
+            "failed to write temp resolv.conf: {e}"
+        )));
+    }
+    drop(file);
 
     let c_src = CString::new(src_path.as_str()).map_err(|_| {
+        let _ = fs::remove_file(&src_path);
         RustyError::Namespace(format!("invalid temp resolv.conf path '{src_path}'"))
     })?;
     let mut targets = vec![Path::new("/etc/resolv.conf").to_path_buf()];

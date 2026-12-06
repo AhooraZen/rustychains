@@ -139,6 +139,7 @@ fn netlink_configures_loopback_in_rootless_netns() {
 fn dns_daemon_sockets_cover_linux_and_android_leak_paths() {
     for required in [
         "/run/systemd/resolve/io.systemd.Resolve",
+        "/run/systemd/resolve/io.systemd.Resolve.Monitor",
         "/dev/socket/dnsproxyd",
         "/dev/socket/mdnsd",
         "/run/avahi-daemon/socket",
@@ -476,4 +477,199 @@ async fn smoltcp_tun_stack_survives_stalled_consumer_with_fast_upstream() {
         .expect("stack task must not panic")
         .expect("stack must return Ok");
     flood_task.abort();
+}
+
+#[tokio::test]
+async fn smoltcp_tun_stack_exits_cleanly_on_tun_eof() {
+    let (host_tun, peer_app) = socketpair(
+        AddressFamily::Unix,
+        SockType::Stream,
+        None,
+        SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+    )
+    .expect("socketpair");
+
+    let mut cfg = Config::default();
+    cfg.proxies
+        .push(ProxyHop::parse_uri("direct://", false).expect("direct uri"));
+    let chain = ProxyChain::new(cfg, Stats::new());
+    let fake_ips = FakeIpTable::new(Ipv4Addr::new(198, 18, 0, 0));
+
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let stack_task = tokio::spawn(run_tun_stack(host_tun, 1500, chain, fake_ips, shutdown_rx));
+
+    // Closing the peer end triggers EOF (Ok(0)) on the TUN fd; stack must exit without spinning.
+    drop(peer_app);
+
+    tokio::time::timeout(Duration::from_secs(2), stack_task)
+        .await
+        .expect("stack must exit promptly on TUN EOF")
+        .expect("stack task must not panic")
+        .expect("stack must return Ok(()) on TUN EOF");
+}
+
+/// Builds a checksummed IPv4+TCP segment with payload.
+fn build_tcp_v4_data_packet(
+    src: SocketAddrV4,
+    dst: SocketAddrV4,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let total_len = u16::try_from(40 + payload.len()).expect("len fits u16");
+    let mut pkt = Vec::with_capacity(usize::from(total_len));
+
+    pkt.push(0x45);
+    pkt.push(0x00);
+    pkt.extend_from_slice(&total_len.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&0x4000u16.to_be_bytes());
+    pkt.push(64);
+    pkt.push(IPPROTO_TCP);
+    pkt.extend_from_slice(&[0, 0]);
+    pkt.extend_from_slice(&src.ip().octets());
+    pkt.extend_from_slice(&dst.ip().octets());
+
+    let ip_cksum = fold_checksum(sum_bytes(&pkt[0..20]));
+    pkt[10..12].copy_from_slice(&ip_cksum.to_be_bytes());
+
+    pkt.extend_from_slice(&src.port().to_be_bytes());
+    pkt.extend_from_slice(&dst.port().to_be_bytes());
+    pkt.extend_from_slice(&seq.to_be_bytes());
+    pkt.extend_from_slice(&ack.to_be_bytes());
+    pkt.push(0x50);
+    pkt.push(flags);
+    pkt.extend_from_slice(&window.to_be_bytes());
+    pkt.extend_from_slice(&[0, 0]);
+    pkt.extend_from_slice(&[0, 0]);
+    pkt.extend_from_slice(payload);
+
+    let mut tcp_sum = sum_bytes(&src.ip().octets());
+    tcp_sum += sum_bytes(&dst.ip().octets());
+    tcp_sum += u32::from(IPPROTO_TCP);
+    tcp_sum += (20 + payload.len()) as u32;
+    tcp_sum += sum_bytes(&pkt[20..]);
+    let tcp_cksum = fold_checksum(tcp_sum);
+    pkt[36..38].copy_from_slice(&tcp_cksum.to_be_bytes());
+    pkt
+}
+
+#[tokio::test]
+async fn smoltcp_tun_stack_aborts_socket_when_to_proxy_closes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let dst_addr = match listener.local_addr().expect("local_addr") {
+        SocketAddr::V4(v4) => v4,
+        SocketAddr::V6(_) => panic!("expected IPv4 listener"),
+    };
+    let server_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            // Immediately drop upstream connection so `to_proxy_rx` closes.
+            drop(stream);
+        }
+    });
+
+    let (host_tun, peer_app) = socketpair(
+        AddressFamily::Unix,
+        SockType::Datagram,
+        None,
+        SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+    )
+    .expect("socketpair");
+
+    let mut cfg = Config::default();
+    cfg.proxies
+        .push(ProxyHop::parse_uri("direct://", false).expect("direct uri"));
+    let chain = ProxyChain::new(cfg, Stats::new());
+    let fake_ips = FakeIpTable::new(Ipv4Addr::new(198, 18, 0, 0));
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let stack_task = tokio::spawn(run_tun_stack(host_tun, 1500, chain, fake_ips, shutdown_rx));
+
+    let src_addr = SocketAddrV4::new(Ipv4Addr::new(10, 254, 0, 2), 43_000);
+    let client_seq = 70_000u32;
+    let syn = build_tcp_v4_packet(src_addr, dst_addr, client_seq, 0, TCP_FLAG_SYN, 65_535);
+    // SAFETY: writing valid SYN packet to peer_app.
+    let _ = unsafe { libc::write(peer_app.as_raw_fd(), syn.as_ptr().cast(), syn.len()) };
+
+    let mut buf = [0u8; 2048];
+    let mut server_seq = None;
+    for _ in 0..50 {
+        // SAFETY: reading SYN-ACK from peer_app.
+        let n = unsafe { libc::read(peer_app.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n >= 32 {
+            let pkt = &buf[..n as usize];
+            if let ParsedPacket::Tcp { flags, .. } = parse_ip_packet(pkt)
+                && (flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == (TCP_FLAG_SYN | TCP_FLAG_ACK)
+            {
+                server_seq = Some(u32::from_be_bytes([pkt[24], pkt[25], pkt[26], pkt[27]]));
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let server_seq = server_seq.expect("expected SYN-ACK");
+
+    let ack = build_tcp_v4_packet(
+        src_addr,
+        dst_addr,
+        client_seq + 1,
+        server_seq + 1,
+        TCP_FLAG_ACK,
+        65_535,
+    );
+    // SAFETY: writing valid ACK packet to peer_app.
+    let _ = unsafe { libc::write(peer_app.as_raw_fd(), ack.as_ptr().cast(), ack.len()) };
+
+    // Wait briefly for upstream accept+drop and proxy task teardown.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Send client data after upstream closed; stack must abort (RST) or close cleanly without hanging.
+    let data_pkt = build_tcp_v4_data_packet(
+        src_addr,
+        dst_addr,
+        client_seq + 1,
+        server_seq + 1,
+        TCP_FLAG_ACK | 0x08,
+        65_535,
+        b"ping-after-close",
+    );
+    // SAFETY: writing valid data packet to peer_app.
+    let _ = unsafe {
+        libc::write(
+            peer_app.as_raw_fd(),
+            data_pkt.as_ptr().cast(),
+            data_pkt.len(),
+        )
+    };
+
+    let mut saw_rst_or_fin = false;
+    for _ in 0..50 {
+        // SAFETY: reading response from peer_app.
+        let n = unsafe { libc::read(peer_app.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n >= 32 {
+            let pkt = &buf[..n as usize];
+            if let ParsedPacket::Tcp { flags, .. } = parse_ip_packet(pkt)
+                && (flags & 0x05) != 0
+            {
+                // RST (0x04) or FIN (0x01)
+                saw_rst_or_fin = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        saw_rst_or_fin,
+        "expected RST or FIN after upstream closed to_proxy"
+    );
+
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), stack_task)
+        .await
+        .expect("stack shutdown")
+        .expect("stack join")
+        .expect("stack ok");
+    let _ = server_task.await;
 }
