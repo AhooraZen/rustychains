@@ -31,6 +31,8 @@ const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
 const BPF_JMP: u16 = 0x05;
 const BPF_JEQ: u16 = 0x10;
+#[cfg(any(target_arch = "x86_64", test))]
+const BPF_JGE: u16 = 0x30;
 const BPF_K: u16 = 0x00;
 const BPF_RET: u16 = 0x06;
 
@@ -66,6 +68,37 @@ const fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
     SockFilter { code, jt, jf, k }
 }
 
+#[cfg(target_arch = "x86_64")]
+const fn build_seccomp_filter() -> [SockFilter; 12] {
+    [
+        // 0: load arch
+        bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARCH),
+        // 1: if arch != current -> ERRNO(ENOSYS) (index 11) to prevent 32-bit compat bypass
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_CURRENT, 0, 9),
+        // 2: load syscall nr
+        bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR),
+        // 3: if nr >= 0x4000_0000 (__X32_SYSCALL_BIT) -> ERRNO(ENOSYS) (index 11)
+        bpf_jump(BPF_JMP | BPF_JGE | BPF_K, 0x4000_0000, 7, 0),
+        // 4: connect -> TRACE (index 10)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_CONNECT, 5, 0),
+        // 5: sendto -> TRACE (index 10)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_SENDTO, 4, 0),
+        // 6: sendmsg -> TRACE (index 10)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_SENDMSG, 3, 0),
+        // 7: sendmmsg -> TRACE (index 10)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_SENDMMSG, 2, 0),
+        // 8: io_uring_setup -> ERRNO(ENOSYS) (index 11) so apps fall back to standard sockets
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_IO_URING_SETUP, 2, 0),
+        // 9: default ALLOW
+        bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        // 10: TRACE
+        bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_TRACE),
+        // 11: ERRNO(ENOSYS)
+        bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ENOSYS),
+    ]
+}
+
+#[cfg(not(target_arch = "x86_64"))]
 const fn build_seccomp_filter() -> [SockFilter; 11] {
     [
         // 0: load arch
@@ -191,8 +224,20 @@ pub fn probe_ptrace_available() -> (bool, String) {
     }
 
     let mut status: libc::c_int = 0;
-    // SAFETY: wait on probe child.
-    unsafe { libc::waitpid(pid, &raw mut status, 0) };
+    let wait_rc = loop {
+        // SAFETY: wait on probe child; retry on EINTR.
+        let rc = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break rc;
+    };
+    if wait_rc < 0 {
+        return (
+            false,
+            format!("waitpid() failed: {}", std::io::Error::last_os_error()),
+        );
+    }
     if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
         let scope_note = scope
             .map(|s| format!("ptrace_scope={s}"))
@@ -233,6 +278,10 @@ mod tests {
                 }
                 c if c == (BPF_JMP | BPF_JEQ | BPF_K) => {
                     let offset = if acc == insn.k { insn.jt } else { insn.jf };
+                    pc += 1 + usize::from(offset);
+                }
+                c if c == (BPF_JMP | BPF_JGE | BPF_K) => {
+                    let offset = if acc >= insn.k { insn.jt } else { insn.jf };
                     pc += 1 + usize::from(offset);
                 }
                 c if c == (BPF_RET | BPF_K) => return insn.k,
@@ -284,6 +333,24 @@ mod tests {
                 eval_seccomp_bpf(&filter, AUDIT_ARCH_CURRENT, nr),
                 SECCOMP_RET_TRACE,
                 "syscall {nr} must trigger SECCOMP_RET_TRACE"
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn rejects_x32_syscall_bit_with_enosys() {
+        let filter = build_seccomp_filter();
+        const X32_BIT: u32 = 0x4000_0000;
+        for nr in [
+            X32_BIT | SYS_CONNECT,
+            X32_BIT | SYS_SENDTO,
+            X32_BIT | (libc::SYS_read as u32),
+        ] {
+            assert_eq!(
+                eval_seccomp_bpf(&filter, AUDIT_ARCH_CURRENT, nr),
+                SECCOMP_RET_ENOSYS,
+                "x32 syscall {nr:#x} must be rejected with ENOSYS"
             );
         }
     }
