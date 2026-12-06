@@ -3,7 +3,7 @@ pub mod seccomp;
 use crate::bypass::{is_loopback_ip, unmap_ipv4};
 use crate::dns::{self, FakeIpTable};
 use crate::engine::ptrace::seccomp::{
-    SYS_CONNECT, SYS_SENDMMSG, SYS_SENDMSG, SYS_SENDTO, install_seccomp_trace_filter,
+    SYS_CONNECT, SYS_SENDMMSG, SYS_SENDMSG, SYS_SENDTO, SYS_SOCKET, install_seccomp_trace_filter,
 };
 use crate::error::{Result, RustyError};
 use crate::proxy::chain::ProxyChain;
@@ -199,6 +199,19 @@ fn skip_syscall(tid: libc::pid_t) -> bool {
         )
     };
     rc == 0
+}
+
+/// Reads the syscall return register (`rax` on `x86_64`, `x0` on `aarch64`) at syscall-exit.
+fn read_syscall_return(tid: libc::pid_t) -> Option<i64> {
+    let regs = read_raw_regs(tid)?;
+    #[cfg(target_arch = "x86_64")]
+    {
+        Some(regs.rax as i64)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        Some(regs.regs[0] as i64)
+    }
 }
 
 /// Sets the syscall return register (`rax` on `x86_64`, `x0` on `aarch64`) at syscall-exit.
@@ -774,6 +787,7 @@ enum PendingExitAction {
     RestoreMemory(Vec<PendingRestore>),
     RestoreArg { arg_index: usize, orig_value: u64 },
     SetReturnValue(i64),
+    RecordSocket { is_inet_dgram: bool },
 }
 
 enum SocketProbeResult {
@@ -790,6 +804,7 @@ enum SocketProbeResult {
 /// closed fd numbers (e.g., a short-lived UDP DNS socket closed before a TCP `connect()`).
 struct SocketTypeCache {
     tid_to_tgid: HashMap<libc::pid_t, libc::pid_t>,
+    tracked_dgram_fds: HashSet<(libc::pid_t, libc::c_int)>,
     pidfd_getfd_unavailable: bool,
     max_entries: usize,
 }
@@ -802,8 +817,25 @@ impl SocketTypeCache {
     fn with_max_entries(max_entries: usize) -> Self {
         Self {
             tid_to_tgid: HashMap::new(),
+            tracked_dgram_fds: HashSet::new(),
             pidfd_getfd_unavailable: false,
             max_entries: max_entries.max(1),
+        }
+    }
+
+    fn has_tracked_dgram_fds(&self) -> bool {
+        !self.tracked_dgram_fds.is_empty()
+    }
+
+    fn record_socket(&mut self, tid: libc::pid_t, fd: libc::c_int, is_inet_dgram: bool) {
+        let tgid = self.resolve_tgid_cached(tid);
+        if is_inet_dgram {
+            if self.tracked_dgram_fds.len() >= self.max_entries {
+                self.tracked_dgram_fds.clear();
+            }
+            self.tracked_dgram_fds.insert((tgid, fd));
+        } else {
+            self.tracked_dgram_fds.remove(&(tgid, fd));
         }
     }
 
@@ -829,17 +861,18 @@ impl SocketTypeCache {
     {
         let tgid = self.resolve_tgid_cached(tid);
         if self.pidfd_getfd_unavailable {
-            return probe_socket_dgram_proc(tgid, fd);
+            return self.tracked_dgram_fds.contains(&(tgid, fd))
+                || probe_socket_dgram_proc(tgid, fd);
         }
 
         match probe(tid, tgid, fd) {
             SocketProbeResult::Known(is_dgram) => is_dgram,
             SocketProbeResult::Unsupported(errno) => {
                 warn!(
-                    "pidfd_getfd unavailable (errno={errno}); falling back to /proc/<tgid>/net/udp{{,6}} socket inode lookup"
+                    "pidfd_getfd unavailable (errno={errno}); falling back to tracked SYS_socket + /proc/<tgid>/net/udp{{,6}} lookup"
                 );
                 self.pidfd_getfd_unavailable = true;
-                probe_socket_dgram_proc(tgid, fd)
+                self.tracked_dgram_fds.contains(&(tgid, fd)) || probe_socket_dgram_proc(tgid, fd)
             }
             SocketProbeResult::TransientError => false,
         }
@@ -850,7 +883,8 @@ impl SocketTypeCache {
     }
 
     fn evict_tgid_for_tid(&mut self, tid: libc::pid_t) {
-        self.tid_to_tgid.remove(&tid);
+        let tgid = self.tid_to_tgid.remove(&tid).unwrap_or(tid);
+        self.tracked_dgram_fds.retain(|&(t, _)| t != tgid);
     }
 }
 
@@ -1099,6 +1133,14 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
                             debug!("failed to inject syscall return {ret} for tid={tid}");
                         }
                     }
+                    PendingExitAction::RecordSocket { is_inet_dgram } => {
+                        if let Some(ret) = read_syscall_return(tid)
+                            && ret >= 0
+                            && ret <= i64::from(libc::c_int::MAX)
+                        {
+                            socket_cache.record_socket(tid, ret as libc::c_int, is_inet_dgram);
+                        }
+                    }
                 }
             }
             ptrace_resume(tid, false, 0);
@@ -1195,6 +1237,20 @@ fn handle_seccomp_stop(
     };
 
     match regs.nr {
+        SYS_SOCKET => {
+            let domain = regs.args[0] as libc::c_int;
+            let sock_type = (regs.args[1] as libc::c_int) & 0xF;
+            let is_inet_dgram =
+                matches!(domain, libc::AF_INET | libc::AF_INET6) && sock_type == libc::SOCK_DGRAM;
+            // Trap syscall-exit for INET/INET6 SOCK_DGRAM sockets (so kernels without
+            // `pidfd_getfd`, e.g. Android 4.4, can recognize unbound UDP sockets on
+            // `connect()`), and for other sockets only when clearing a previously tracked fd.
+            if is_inet_dgram || socket_cache.has_tracked_dgram_fds() {
+                pending_exits.insert(tid, PendingExitAction::RecordSocket { is_inet_dgram });
+                return true;
+            }
+            false
+        }
         SYS_CONNECT => {
             let fd = regs.args[0] as libc::c_int;
             let addr_ptr = regs.args[1];
@@ -2064,5 +2120,30 @@ mod tests {
         assert_eq!(find_proc_net_peer_uid(&table, client, None), Some(1000));
         let other: SocketAddr = "127.0.0.1:9999".parse().expect("other");
         assert_eq!(find_proc_net_peer_uid(&table, client, Some(other)), None);
+    }
+
+    #[test]
+    fn socket_type_cache_tracks_dgram_fds_when_pidfd_getfd_is_unavailable() {
+        let mut cache = SocketTypeCache::with_max_entries(64);
+        let pid = std::process::id() as libc::pid_t;
+        cache.record_socket(pid, 7, true);
+        assert!(cache.has_tracked_dgram_fds());
+
+        let is_dgram = cache.is_dgram_with_probe(pid, 7, |_, _, _| {
+            SocketProbeResult::Unsupported(libc::ENOSYS)
+        });
+        assert!(is_dgram, "tracked SOCK_DGRAM fd must be detected on ENOSYS");
+
+        // Reusing fd 7 for SOCK_STREAM clears the tracked entry.
+        cache.record_socket(pid, 7, false);
+        assert!(!cache.has_tracked_dgram_fds());
+        assert!(!cache.is_dgram_with_probe(pid, 7, |_, _, _| {
+            unreachable!("pidfd_getfd already marked unavailable")
+        }));
+
+        // Evicting tgid clears tracked fds for that process.
+        cache.record_socket(pid, 9, true);
+        cache.evict_tgid_for_tid(pid);
+        assert!(!cache.has_tracked_dgram_fds());
     }
 }

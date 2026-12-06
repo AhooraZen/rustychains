@@ -2,6 +2,15 @@
 
 All notable changes to `rustychains` are documented here.
 
+## [0.4.32] - 2026-12-06
+
+### Fixed
+- **`netns` as root (`uid == 0`)**: Skip `CLONE_NEWUSER` when already running as root so non-root device owners (e.g. Android's `system:vpn` on `/dev/tun`) stay mapped and accessible inside the isolated network namespace.
+- **`ptrace` UDP socket detection on kernels `< 5.6` (Android 4.4)**: Trace `SYS_socket` in seccomp-BPF and track `AF_INET`/`AF_INET6` `SOCK_DGRAM` file descriptors in `SocketTypeCache` so unbound connected UDP sockets (such as Go's pure-Go DNS resolver) route to the UDP bridge even when `pidfd_getfd` returns `ENOSYS`.
+
+### Added
+- **ELF-aware `--engine auto`**: Automatically inspects target ELF headers (`PT_INTERP` and Go `PT_NOTE` build ID) and upgrades from `preload` to `ptrace` for static or Go binaries on non-rooted Termux/Android.
+
 ## [0.4.31] - 2026-12-06
 
 ### Security, Reliability & New Features

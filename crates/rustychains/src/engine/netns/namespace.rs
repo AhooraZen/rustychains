@@ -140,20 +140,22 @@ pub fn probe_netns_available() -> (bool, String) {
             let uid = unsafe { libc::geteuid() };
             // SAFETY: getegid() is always safe and has no preconditions.
             let gid = unsafe { libc::getegid() };
-            // SAFETY: unshare() in freshly forked probe child.
-            let unshare_rc = unsafe {
-                libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWNS)
-            };
-            if unshare_rc != 0 {
-                if uid == 0 {
-                    // SAFETY: unshare() fallback in freshly forked probe child when uid == 0.
-                    if unsafe { libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWNS) } != 0 {
-                        return Err(1);
-                    }
-                } else {
+            // When already root (uid == 0), skip CLONE_NEWUSER: entering a 1-UID userns
+            // unmaps non-root device owners (e.g. Android's `system:vpn` on `/dev/tun`)
+            // and causes EACCES on TUN/netlink setup.
+            if uid == 0 {
+                // SAFETY: unshare() in freshly forked probe child as root.
+                if unsafe { libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWNS) } != 0 {
                     return Err(1);
                 }
             } else {
+                // SAFETY: unshare() in freshly forked probe child.
+                if unsafe {
+                    libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWNS)
+                } != 0
+                {
+                    return Err(1);
+                }
                 let _ = fs::write("/proc/self/setgroups", "deny\n");
                 if fs::write("/proc/self/uid_map", format!("{uid} {uid} 1\n")).is_err()
                     || fs::write("/proc/self/gid_map", format!("{gid} {gid} 1\n")).is_err()
@@ -291,27 +293,28 @@ fn child_setup_and_exec(
         }
     }
 
-    // 1. Unshare user + network + mount namespaces.
-    // SAFETY: unshare in newly forked child.
-    let unshare_rc =
-        unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWNS) };
-    if unshare_rc != 0 {
-        if orig_uid == 0 {
-            // SAFETY: unshare() fallback in newly forked child when orig_uid == 0.
-            let rc2 = unsafe { libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWNS) };
-            if rc2 != 0 {
-                return Err(RustyError::Namespace(format!(
-                    "unshare(NEWNET|NEWNS) failed: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-        } else {
+    // 1. Unshare network + mount namespaces (plus user namespace when unprivileged).
+    // When already root (orig_uid == 0), skip CLONE_NEWUSER so non-root device owners
+    // such as Android's `system:vpn` on `/dev/tun` stay mapped and accessible.
+    if orig_uid == 0 {
+        // SAFETY: unshare() in newly forked child as root.
+        let rc = unsafe { libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWNS) };
+        if rc != 0 {
+            return Err(RustyError::Namespace(format!(
+                "unshare(NEWNET|NEWNS) failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+    } else {
+        // SAFETY: unshare() in newly forked child.
+        let unshare_rc =
+            unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWNS) };
+        if unshare_rc != 0 {
             return Err(RustyError::Namespace(format!(
                 "unshare(NEWUSER|NEWNET|NEWNS) failed: {}",
                 std::io::Error::last_os_error()
             )));
         }
-    } else {
         let _ = fs::write("/proc/self/setgroups", "deny\n");
         fs::write("/proc/self/uid_map", format!("{orig_uid} {orig_uid} 1\n"))
             .map_err(|e| RustyError::Namespace(format!("failed to write uid_map: {e}")))?;

@@ -33,15 +33,15 @@ curl -fsSL https://raw.githubusercontent.com/AhooraZen/rustychains/main/install.
 `x86_64` (`amd64`):
 
 ```bash
-curl -fsSLO https://github.com/AhooraZen/rustychains/releases/download/v0.4.31/rustychains_0.4.31_amd64.deb
-sudo apt install ./rustychains_0.4.31_amd64.deb
+curl -fsSLO https://github.com/AhooraZen/rustychains/releases/download/v0.4.32/rustychains_0.4.32_amd64.deb
+sudo apt install ./rustychains_0.4.32_amd64.deb
 ```
 
 `aarch64` (`arm64`):
 
 ```bash
-curl -fsSLO https://github.com/AhooraZen/rustychains/releases/download/v0.4.31/rustychains_0.4.31_arm64.deb
-sudo apt install ./rustychains_0.4.31_arm64.deb
+curl -fsSLO https://github.com/AhooraZen/rustychains/releases/download/v0.4.32/rustychains_0.4.32_arm64.deb
+sudo apt install ./rustychains_0.4.32_arm64.deb
 ```
 
 ### Arch Linux / CachyOS / Manjaro (`.pkg.tar.zst`)
@@ -49,8 +49,8 @@ sudo apt install ./rustychains_0.4.31_arm64.deb
 `x86_64`:
 
 ```bash
-curl -fsSLO https://github.com/AhooraZen/rustychains/releases/download/v0.4.31/rustychains-0.4.31-1-x86_64.pkg.tar.zst
-sudo pacman -U ./rustychains-0.4.31-1-x86_64.pkg.tar.zst
+curl -fsSLO https://github.com/AhooraZen/rustychains/releases/download/v0.4.32/rustychains-0.4.32-1-x86_64.pkg.tar.zst
+sudo pacman -U ./rustychains-0.4.32-1-x86_64.pkg.tar.zst
 ```
 
 If you prefer building locally with `makepkg` (works on both `x86_64` and native Arch Linux ARM):
@@ -66,21 +66,21 @@ makepkg -si
 `x86_64`:
 
 ```bash
-curl -fsSL https://github.com/AhooraZen/rustychains/releases/download/v0.4.31/rustychains-x86_64-unknown-linux-gnu -o rustychains
+curl -fsSL https://github.com/AhooraZen/rustychains/releases/download/v0.4.32/rustychains-x86_64-unknown-linux-gnu -o rustychains
 sudo install -m 755 rustychains /usr/local/bin/rustychains
 ```
 
 `aarch64`:
 
 ```bash
-curl -fsSL https://github.com/AhooraZen/rustychains/releases/download/v0.4.31/rustychains-aarch64-unknown-linux-gnu -o rustychains
+curl -fsSL https://github.com/AhooraZen/rustychains/releases/download/v0.4.32/rustychains-aarch64-unknown-linux-gnu -o rustychains
 sudo install -m 755 rustychains /usr/local/bin/rustychains
 ```
 
-Verify checksums anytime with [`SHA256SUMS`](https://github.com/AhooraZen/rustychains/releases/download/v0.4.31/SHA256SUMS):
+Verify checksums anytime with [`SHA256SUMS`](https://github.com/AhooraZen/rustychains/releases/download/v0.4.32/SHA256SUMS):
 
 ```bash
-curl -fsSLO https://github.com/AhooraZen/rustychains/releases/download/v0.4.31/SHA256SUMS
+curl -fsSLO https://github.com/AhooraZen/rustychains/releases/download/v0.4.32/SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 

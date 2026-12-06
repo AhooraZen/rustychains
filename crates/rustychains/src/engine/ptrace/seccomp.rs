@@ -4,8 +4,9 @@ use std::mem;
 use std::ptr;
 
 // Architecture-portable Linux syscall numbers:
-// x86_64: connect=42, sendto=44, sendmsg=46, sendmmsg=307, io_uring_setup=425
-// aarch64: connect=203, sendto=206, sendmsg=211, sendmmsg=269, io_uring_setup=425
+// x86_64: socket=41, connect=42, sendto=44, sendmsg=46, sendmmsg=307, io_uring_setup=425
+// aarch64: socket=198, connect=203, sendto=206, sendmsg=211, sendmmsg=269, io_uring_setup=425
+pub const SYS_SOCKET: u32 = libc::SYS_socket as u32;
 pub const SYS_CONNECT: u32 = libc::SYS_connect as u32;
 pub const SYS_SENDTO: u32 = libc::SYS_sendto as u32;
 pub const SYS_SENDMSG: u32 = libc::SYS_sendmsg as u32;
@@ -69,6 +70,38 @@ const fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
 }
 
 #[cfg(target_arch = "x86_64")]
+const fn build_seccomp_filter() -> [SockFilter; 13] {
+    [
+        // 0: load arch
+        bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARCH),
+        // 1: if arch != current -> ERRNO(ENOSYS) (index 12) to prevent 32-bit compat bypass
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_CURRENT, 0, 10),
+        // 2: load syscall nr
+        bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR),
+        // 3: if nr >= 0x4000_0000 (__X32_SYSCALL_BIT) -> ERRNO(ENOSYS) (index 12)
+        bpf_jump(BPF_JMP | BPF_JGE | BPF_K, 0x4000_0000, 8, 0),
+        // 4: socket -> TRACE (index 11) (tracks SOCK_DGRAM fds on kernels without pidfd_getfd)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_SOCKET, 6, 0),
+        // 5: connect -> TRACE (index 11)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_CONNECT, 5, 0),
+        // 6: sendto -> TRACE (index 11)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_SENDTO, 4, 0),
+        // 7: sendmsg -> TRACE (index 11)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_SENDMSG, 3, 0),
+        // 8: sendmmsg -> TRACE (index 11)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_SENDMMSG, 2, 0),
+        // 9: io_uring_setup -> ERRNO(ENOSYS) (index 12) so apps fall back to standard sockets
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_IO_URING_SETUP, 2, 0),
+        // 10: default ALLOW
+        bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        // 11: TRACE
+        bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_TRACE),
+        // 12: ERRNO(ENOSYS)
+        bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ENOSYS),
+    ]
+}
+
+#[cfg(not(target_arch = "x86_64"))]
 const fn build_seccomp_filter() -> [SockFilter; 12] {
     [
         // 0: load arch
@@ -77,8 +110,8 @@ const fn build_seccomp_filter() -> [SockFilter; 12] {
         bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_CURRENT, 0, 9),
         // 2: load syscall nr
         bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR),
-        // 3: if nr >= 0x4000_0000 (__X32_SYSCALL_BIT) -> ERRNO(ENOSYS) (index 11)
-        bpf_jump(BPF_JMP | BPF_JGE | BPF_K, 0x4000_0000, 7, 0),
+        // 3: socket -> TRACE (index 10) (tracks SOCK_DGRAM fds on kernels without pidfd_getfd)
+        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_SOCKET, 6, 0),
         // 4: connect -> TRACE (index 10)
         bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_CONNECT, 5, 0),
         // 5: sendto -> TRACE (index 10)
@@ -94,34 +127,6 @@ const fn build_seccomp_filter() -> [SockFilter; 12] {
         // 10: TRACE
         bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_TRACE),
         // 11: ERRNO(ENOSYS)
-        bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ENOSYS),
-    ]
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-const fn build_seccomp_filter() -> [SockFilter; 11] {
-    [
-        // 0: load arch
-        bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARCH),
-        // 1: if arch != current -> ERRNO(ENOSYS) (index 10) to prevent 32-bit compat bypass
-        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_CURRENT, 0, 8),
-        // 2: load syscall nr
-        bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_NR),
-        // 3: connect -> TRACE (index 9)
-        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_CONNECT, 5, 0),
-        // 4: sendto -> TRACE (index 9)
-        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_SENDTO, 4, 0),
-        // 5: sendmsg -> TRACE (index 9)
-        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_SENDMSG, 3, 0),
-        // 6: sendmmsg -> TRACE (index 9)
-        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_SENDMMSG, 2, 0),
-        // 7: io_uring_setup -> ERRNO(ENOSYS) (index 10) so apps fall back to standard sockets
-        bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SYS_IO_URING_SETUP, 2, 0),
-        // 8: default ALLOW
-        bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-        // 9: TRACE
-        bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_TRACE),
-        // 10: ERRNO(ENOSYS)
         bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ENOSYS),
     ]
 }
@@ -326,9 +331,15 @@ mod tests {
     }
 
     #[test]
-    fn traps_connect_sendto_sendmsg_sendmmsg() {
+    fn traps_socket_connect_sendto_sendmsg_sendmmsg() {
         let filter = build_seccomp_filter();
-        for nr in [SYS_CONNECT, SYS_SENDTO, SYS_SENDMSG, SYS_SENDMMSG] {
+        for nr in [
+            SYS_SOCKET,
+            SYS_CONNECT,
+            SYS_SENDTO,
+            SYS_SENDMSG,
+            SYS_SENDMMSG,
+        ] {
             assert_eq!(
                 eval_seccomp_bpf(&filter, AUDIT_ARCH_CURRENT, nr),
                 SECCOMP_RET_TRACE,

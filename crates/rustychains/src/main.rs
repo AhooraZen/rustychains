@@ -4,7 +4,7 @@ use rustychains::cli::Cli;
 use rustychains::config::{Config, ProxyHop, discover_config_path, load_config_file, quote_json};
 use rustychains::dns::FakeIpTable;
 use rustychains::doctor::run_doctor;
-use rustychains::engine::{SelectedEngine, run_engine, select_engine};
+use rustychains::engine::{SelectedEngine, run_engine, select_engine_for_command};
 use rustychains::error::{Result, RustyError};
 use rustychains::proxy::chain::ProxyChain;
 use rustychains::stats::Stats;
@@ -177,7 +177,8 @@ fn load_and_merge_config(cli: &Cli) -> Result<(Config, Option<PathBuf>)> {
 fn run_check_config(cli: &Cli) -> ExitCode {
     match load_and_merge_config(cli).and_then(|(cfg, loaded_path)| {
         init_logging(cfg.quiet, cfg.verbose);
-        let resolved_engine = select_engine(cfg.engine)?;
+        let resolved_engine =
+            select_engine_for_command(cfg.engine, cli.command.first().map(String::as_str))?;
         Ok((cfg, loaded_path, resolved_engine))
     }) {
         Ok((cfg, loaded_path, resolved_engine)) => {
@@ -474,7 +475,7 @@ fn run(cli: Cli) -> Result<i32> {
     // from config files suppresses info/warn logs.
     init_logging(cfg.quiet, cfg.verbose);
 
-    let selected = select_engine(cfg.engine)?;
+    let selected = select_engine_for_command(cfg.engine, cli.command.first().map(String::as_str))?;
     let show_stats = cfg.stats;
     let json_stats = cli.json;
     let fake_ip_prefix = cfg.fake_ip_prefix_v4;
