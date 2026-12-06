@@ -261,7 +261,7 @@ mod tests {
         };
         let json = report.to_json();
         assert!(json.starts_with('{') && json.ends_with('}'));
-        assert!(json.contains("\"version\":\"0.4.0\""));
+        assert!(json.contains(concat!("\"version\":\"", env!("CARGO_PKG_VERSION"), "\"")));
         assert!(json.contains("\"environment\":\"Arch \\\"Linux\\\"\""));
         assert!(json.contains("\"auto_selected\":\"netns\""));
         assert!(json.contains("\"ok\":true"));
