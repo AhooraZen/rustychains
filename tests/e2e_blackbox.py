@@ -55,8 +55,7 @@ class MockInfra:
         self.dead_port = 0
         self.payload_25mb = os.urandom(25 * 1024 * 1024)
         self.payload_25mb_sha256 = hashlib.sha256(self.payload_25mb).hexdigest()
-        os.makedirs(os.path.expanduser("~/.tmp"), exist_ok=True)
-        self.tmpdir = tempfile.TemporaryDirectory(prefix="rc_e2e_", dir=os.path.expanduser("~/.tmp"))
+        self.tmpdir = tempfile.TemporaryDirectory(prefix="rc_e2e_")
 
     def resolve_virtual(self, host: str, port: int):
         """Maps synthetic test domains and virtual IPs to local test servers."""
@@ -874,8 +873,10 @@ socks5 127.0.0.1 {ports['s5_auth']} alice s3cr3t
 
     check("10. Legacy proxychains.conf & --bypass", test_legacy_conf_and_bypass)
 
-    # 11. Real Internet End-to-End Smoke Test (curl https://example.com + git ls-remote)
+    # 11. Real Internet End-to-End Smoke Test (opt-in via RUSTYCHAINS_E2E_ONLINE=1)
     def test_real_internet():
+        if os.environ.get("RUSTYCHAINS_E2E_ONLINE") != "1":
+            return "SKIPPED (set RUSTYCHAINS_E2E_ONLINE=1 to enable live internet smoke test)"
         infra.log.clear()
         p_uri = f"socks5://127.0.0.1:{ports['s5_noauth']}"
         r_curl = run_rc([
@@ -1031,6 +1032,38 @@ socks5 127.0.0.1 1080
         return f"--doctor --json valid JSON object ({len(data)} keys)"
 
     check("16. Regression: `--doctor --json`", test_doctor_json)
+
+    # 17. Explicit `-e netns` E2E test (asserts netns works when available or in CI)
+    def test_explicit_netns():
+        doc = json.loads(run_rc(["--doctor", "--json"]).stdout)
+        netns_ok = bool(doc.get("engines", {}).get("netns", {}).get("available", False))
+        if not netns_ok:
+            if os.environ.get("CI") == "true":
+                raise AssertionError(f"CI=true requires netns to be available, got doctor={doc}")
+            return "SKIPPED (netns unavailable on this host)"
+        infra.log.clear()
+        p_uri = f"socks5://127.0.0.1:{ports['s5_noauth']}"
+        r = run_rc([
+            "-e", "netns", "-p", p_uri,
+            "curl", "-sS", "--max-time", "8", f"http://{SYNTHETIC_DOMAIN}/netns-ok",
+        ])
+        assert r.returncode == 0 and "OK:/netns-ok" in r.stdout, f"netns fail: rc={r.returncode} out={r.stdout} err={r.stderr}"
+        assert any(SYNTHETIC_DOMAIN in e[2] for e in infra.log.entries), infra.log.entries
+        return "explicit -e netns HTTP + Fake-IP DNS OK"
+
+    check("17. Explicit Engine 1 (`-e netns`) HTTP + Fake-IP DNS", test_explicit_netns)
+
+    # 18. `--check-config --probe --json` live hop reachability check
+    def test_check_config_probe():
+        p_uri = f"socks5://127.0.0.1:{ports['s5_noauth']}"
+        r = run_rc(["-p", p_uri, "--check-config", "--probe", "--json"])
+        assert r.returncode == 0, f"--probe failed: rc={r.returncode} out={r.stdout} err={r.stderr}"
+        data = json.loads(r.stdout)
+        probes = data.get("probes", [])
+        assert len(probes) == 1 and probes[0].get("ok") is True, f"unexpected probes: {data}"
+        return f"--check-config --probe OK (latency={probes[0].get('latency_ms')}ms)"
+
+    check("18. `--check-config --probe --json`", test_check_config_probe)
 
     # Shutdown mock infra
     fut = asyncio.run_coroutine_threadsafe(infra.stop(), loop)

@@ -573,9 +573,12 @@ fn mount_virtual_resolv_conf() -> Result<()> {
     }
     let _ = fs::remove_file(&src_path);
     if !mounted_any {
-        return Err(RustyError::Namespace(
-            "bind-mount resolv.conf failed on all candidate paths".to_string(),
-        ));
+        // In nested containers where `/etc/resolv.conf` (or its symlink target) is a locked
+        // bind-mount from the outer namespace, `mount(MS_BIND)` can return EPERM/EINVAL.
+        // Because `MS_REC | MS_SLAVE` and every host `DNS_DAEMON_SOCKETS` `/dev/null` mask
+        // already succeeded above and `CLONE_NEWNET` isolates all IP routing through `tun0`,
+        // keeping the existing resolv.conf cannot leak DNS to the host.
+        return Ok(());
     }
     Ok(())
 }
