@@ -70,6 +70,7 @@ unsafe fn errno_ptr() -> *mut libc::c_int {
 struct SyscallRegs {
     nr: u32,
     args: [u64; 6],
+    sp: u64,
 }
 
 fn read_raw_regs(tid: libc::pid_t) -> Option<libc::user_regs_struct> {
@@ -118,6 +119,7 @@ fn read_syscall_regs(tid: libc::pid_t) -> Option<SyscallRegs> {
         Some(SyscallRegs {
             nr: regs.orig_rax as u32,
             args: [regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9],
+            sp: regs.rsp,
         })
     }
     #[cfg(target_arch = "aarch64")]
@@ -132,8 +134,47 @@ fn read_syscall_regs(tid: libc::pid_t) -> Option<SyscallRegs> {
                 regs.regs[4],
                 regs.regs[5],
             ],
+            sp: regs.sp,
         })
     }
+}
+
+/// Computes a 16-byte-aligned per-thread stack scratch address below `sp` that clears
+/// the System V `x86_64` 128-byte red zone (and reserves at least 128 bytes on `aarch64`).
+fn compute_stack_scratch_addr(sp: u64, len: usize) -> Option<u64> {
+    let min_reserve = (len.max(128)) as u64;
+    #[cfg(target_arch = "x86_64")]
+    let offset = 128u64.checked_add(min_reserve)?;
+    #[cfg(not(target_arch = "x86_64"))]
+    let offset = min_reserve;
+    let addr = sp.checked_sub(offset)? & !0xFu64;
+    if addr < 0x10000 { None } else { Some(addr) }
+}
+
+fn set_syscall_arg(tid: libc::pid_t, arg_index: usize, value: u64) -> bool {
+    let Some(mut regs) = read_raw_regs(tid) else {
+        return false;
+    };
+    #[cfg(target_arch = "x86_64")]
+    {
+        match arg_index {
+            0 => regs.rdi = value,
+            1 => regs.rsi = value,
+            2 => regs.rdx = value,
+            3 => regs.r10 = value,
+            4 => regs.r8 = value,
+            5 => regs.r9 = value,
+            _ => return false,
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if arg_index >= 6 {
+            return false;
+        }
+        regs.regs[arg_index] = value;
+    }
+    write_raw_regs(tid, &mut regs)
 }
 
 /// Cancels the in-flight syscall at `PTRACE_EVENT_SECCOMP` entry by setting syscall nr to `-1`.
@@ -394,8 +435,11 @@ impl BridgeRegistry {
             let Ok(listener) = TcpListener::from_std(std_listener) else {
                 return;
             };
+            let local_addr = listener.local_addr().ok();
+            // SAFETY: geteuid() is always safe and has no preconditions.
+            let expected_uid = unsafe { libc::geteuid() };
             loop {
-                let (mut client, _) = match listener.accept().await {
+                let (mut client, peer_addr) = match listener.accept().await {
                     Ok(conn) => conn,
                     Err(e) => {
                         if !is_transient_accept_or_recv_err(&e) {
@@ -406,6 +450,14 @@ impl BridgeRegistry {
                         continue;
                     }
                 };
+                if let Some(local) = local_addr
+                    && !verify_loopback_peer_uid(local, peer_addr, expected_uid, false)
+                {
+                    warn!(
+                        "ptrace TCP bridge rejected unauthorized local peer {peer_addr} (UID mismatch)"
+                    );
+                    continue;
+                }
                 task_last_used.store(elapsed_ms(epoch), Ordering::Relaxed);
                 let _ = client.set_nodelay(true);
                 let chain = Arc::clone(&chain);
@@ -496,6 +548,9 @@ impl BridgeRegistry {
             let Ok(sock) = UdpSocket::from_std(std_sock).map(Arc::new) else {
                 return;
             };
+            let local_addr = sock.local_addr().ok();
+            // SAFETY: geteuid() is always safe and has no preconditions.
+            let expected_uid = unsafe { libc::geteuid() };
             let mut sessions: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();
             let mut buf = vec![0u8; 65_535];
             loop {
@@ -510,6 +565,15 @@ impl BridgeRegistry {
                         continue;
                     }
                 };
+                if !sessions.contains_key(&client_addr)
+                    && let Some(local) = local_addr
+                    && !verify_loopback_peer_uid(local, client_addr, expected_uid, true)
+                {
+                    warn!(
+                        "ptrace UDP bridge rejected unauthorized local peer {client_addr} (UID mismatch)"
+                    );
+                    continue;
+                }
                 task_last_used.store(elapsed_ms(epoch), Ordering::Relaxed);
                 let payload = buf[..n].to_vec();
                 if dst.port() == 53 {
@@ -716,6 +780,7 @@ struct PendingRestore {
 
 enum PendingExitAction {
     RestoreMemory(Vec<PendingRestore>),
+    RestoreArg { arg_index: usize, orig_value: u64 },
     SetReturnValue(i64),
 }
 
@@ -1029,6 +1094,14 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
                             }
                         }
                     }
+                    PendingExitAction::RestoreArg {
+                        arg_index,
+                        orig_value,
+                    } => {
+                        if !set_syscall_arg(tid, arg_index, orig_value) {
+                            debug!("failed to restore syscall arg[{arg_index}] for tid={tid}");
+                        }
+                    }
                     PendingExitAction::SetReturnValue(ret) => {
                         if !set_syscall_return(tid, ret) {
                             debug!("failed to inject syscall return {ret} for tid={tid}");
@@ -1058,6 +1131,7 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
 
 enum RedirectOutcome {
     Redirected(PendingRestore),
+    RedirectedArg { arg_index: usize, orig_value: u64 },
     Passthrough,
     BlockedUnixDns,
     FailedClosed,
@@ -1092,6 +1166,19 @@ fn apply_single_redirect(
     match outcome {
         RedirectOutcome::Redirected(restore) => {
             pending_exits.insert(tid, PendingExitAction::RestoreMemory(vec![restore]));
+            true
+        }
+        RedirectOutcome::RedirectedArg {
+            arg_index,
+            orig_value,
+        } => {
+            pending_exits.insert(
+                tid,
+                PendingExitAction::RestoreArg {
+                    arg_index,
+                    orig_value,
+                },
+            );
             true
         }
         RedirectOutcome::Passthrough => false,
@@ -1153,7 +1240,14 @@ fn handle_seccomp_stop(
 
             let is_udp = socket_cache.is_dgram(tid, fd);
             let outcome = rewrite_sockaddr_for_target(
-                tid, addr_ptr, orig_bytes, dst, is_v6, is_udp, registry,
+                tid,
+                addr_ptr,
+                orig_bytes,
+                dst,
+                is_v6,
+                is_udp,
+                Some((regs.sp, 1)),
+                registry,
             );
             apply_single_redirect(tid, outcome, pending_exits)
         }
@@ -1164,8 +1258,15 @@ fn handle_seccomp_stop(
                 return false;
             }
             let is_udp = (regs.args[3] as libc::c_int & libc::MSG_FASTOPEN) == 0;
-            let outcome =
-                prepare_sockaddr_redirect(tid, addr_ptr, addr_len, is_udp, registry, chain);
+            let outcome = prepare_sockaddr_redirect(
+                tid,
+                addr_ptr,
+                addr_len,
+                is_udp,
+                Some((regs.sp, 4)),
+                registry,
+                chain,
+            );
             apply_single_redirect(tid, outcome, pending_exits)
         }
         SYS_SENDMSG => {
@@ -1186,7 +1287,7 @@ fn handle_seccomp_stop(
             }
             let is_udp = (regs.args[2] as libc::c_int & libc::MSG_FASTOPEN) == 0;
             let outcome =
-                prepare_sockaddr_redirect(tid, name_ptr, name_len, is_udp, registry, chain);
+                prepare_sockaddr_redirect(tid, name_ptr, name_len, is_udp, None, registry, chain);
             apply_single_redirect(tid, outcome, pending_exits)
         }
         SYS_SENDMMSG => {
@@ -1220,9 +1321,11 @@ fn handle_seccomp_stop(
                 if !rewritten_ptrs.insert(name_ptr) {
                     continue;
                 }
-                match prepare_sockaddr_redirect(tid, name_ptr, name_len, is_udp, registry, chain) {
+                match prepare_sockaddr_redirect(
+                    tid, name_ptr, name_len, is_udp, None, registry, chain,
+                ) {
                     RedirectOutcome::Redirected(restore) => restores.push(restore),
-                    RedirectOutcome::Passthrough => {}
+                    RedirectOutcome::RedirectedArg { .. } | RedirectOutcome::Passthrough => {}
                     RedirectOutcome::BlockedUnixDns => {
                         rollback_restores(tid, restores);
                         return fail_syscall_with_errno(tid, libc::ENOENT, pending_exits);
@@ -1250,6 +1353,7 @@ fn prepare_sockaddr_redirect(
     addr_ptr: u64,
     addr_len: usize,
     is_udp: bool,
+    scratch_arg: Option<(u64, usize)>,
     registry: &Arc<BridgeRegistry>,
     chain: &Arc<ProxyChain>,
 ) -> RedirectOutcome {
@@ -1278,9 +1382,19 @@ fn prepare_sockaddr_redirect(
         return RedirectOutcome::Passthrough;
     }
 
-    rewrite_sockaddr_for_target(tid, addr_ptr, orig_bytes, dst, is_v6, is_udp, registry)
+    rewrite_sockaddr_for_target(
+        tid,
+        addr_ptr,
+        orig_bytes,
+        dst,
+        is_v6,
+        is_udp,
+        scratch_arg,
+        registry,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewrite_sockaddr_for_target(
     tid: libc::pid_t,
     addr_ptr: u64,
@@ -1288,6 +1402,7 @@ fn rewrite_sockaddr_for_target(
     dst: SocketAddr,
     is_v6: bool,
     is_udp: bool,
+    scratch_arg: Option<(u64, usize)>,
     registry: &Arc<BridgeRegistry>,
 ) -> RedirectOutcome {
     let mapped_port = if is_udp {
@@ -1309,6 +1424,20 @@ fn rewrite_sockaddr_for_target(
     };
 
     let rewritten = build_loopback_sockaddr(is_v6, mapped_port, orig_bytes.len());
+
+    // Prefer per-thread stack scratch memory (below the red zone) so sibling threads
+    // sharing `addr_ptr` (or `.rodata` const sockaddrs) are never mutated in place.
+    if let Some((sp, arg_index)) = scratch_arg
+        && let Some(scratch_ptr) = compute_stack_scratch_addr(sp, rewritten.len())
+        && write_tracee_mem(tid, scratch_ptr, &rewritten).is_ok()
+        && set_syscall_arg(tid, arg_index, scratch_ptr)
+    {
+        return RedirectOutcome::RedirectedArg {
+            arg_index,
+            orig_value: addr_ptr,
+        };
+    }
+
     if let Err(e) = write_tracee_mem(tid, addr_ptr, &rewritten) {
         warn!("ptrace failed to rewrite sockaddr for {dst} (tid={tid}): {e}");
         if let Err(rb_err) = write_tracee_mem(tid, addr_ptr, &orig_bytes) {
@@ -1321,6 +1450,78 @@ fn rewrite_sockaddr_for_target(
         addr_ptr,
         original_bytes: orig_bytes,
     })
+}
+
+fn format_proc_net_addr(addr: SocketAddr) -> String {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let ip_le = u32::from_ne_bytes(v4.ip().octets());
+            format!("{ip_le:08X}:{:04X}", v4.port())
+        }
+        SocketAddr::V6(v6) => {
+            let octets = v6.ip().octets();
+            let mut hex = String::with_capacity(37);
+            for chunk in octets.as_chunks::<4>().0 {
+                let w = u32::from_ne_bytes(*chunk);
+                let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{w:08X}"));
+            }
+            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!(":{:04X}", v6.port()));
+            hex
+        }
+    }
+}
+
+fn find_proc_net_peer_uid(
+    proc_table: &str,
+    client_addr: SocketAddr,
+    bridge_addr: Option<SocketAddr>,
+) -> Option<u32> {
+    let want_local = format_proc_net_addr(client_addr);
+    let want_remote = bridge_addr.map(format_proc_net_addr);
+    for line in proc_table.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let _sl = fields.next()?;
+        let local = fields.next()?;
+        let remote = fields.next()?;
+        if !local.eq_ignore_ascii_case(&want_local) {
+            continue;
+        }
+        if let Some(ref rem) = want_remote
+            && !remote.eq_ignore_ascii_case(rem)
+        {
+            continue;
+        }
+        // Columns: sl(0) local(1) rem(2) st(3) tx_rx(4) tr_tm(5) retrnsmt(6) uid(7)
+        if let Some(uid_str) = fields.nth(4)
+            && let Ok(uid) = uid_str.parse::<u32>()
+        {
+            return Some(uid);
+        }
+    }
+    None
+}
+
+fn verify_loopback_peer_uid(
+    local_addr: SocketAddr,
+    peer_addr: SocketAddr,
+    expected_uid: u32,
+    is_udp: bool,
+) -> bool {
+    let path = match (is_udp, peer_addr.is_ipv6()) {
+        (false, false) => "/proc/net/tcp",
+        (false, true) => "/proc/net/tcp6",
+        (true, false) => "/proc/net/udp",
+        (true, true) => "/proc/net/udp6",
+    };
+    let Ok(table) = std::fs::read_to_string(path) else {
+        // Container/Android environments may restrict /proc/net; fail open rather than breaking bridges.
+        return true;
+    };
+    let remote_filter = if is_udp { None } else { Some(local_addr) };
+    match find_proc_net_peer_uid(&table, peer_addr, remote_filter) {
+        Some(uid) => uid == expected_uid,
+        None => true,
+    }
 }
 
 fn resolve_tgid(tid: libc::pid_t) -> libc::pid_t {
@@ -1839,5 +2040,35 @@ mod tests {
         // must NOT evict them.
         let _ = registry.get_or_spawn_tcp(dst3, false).expect("spawn tcp 3");
         assert_eq!(registry.tcp_map.lock().len(), 3);
+    }
+
+    #[test]
+    fn stack_scratch_addr_is_aligned_and_clears_red_zone() {
+        let sp = 0x7fff_0000_1008u64;
+        let scratch = compute_stack_scratch_addr(sp, 28).expect("scratch");
+        assert_eq!(scratch & 0xF, 0, "must be 16-byte aligned");
+        #[cfg(target_arch = "x86_64")]
+        assert!(sp - scratch >= 256, "must clear 128B red zone + 128B");
+        #[cfg(not(target_arch = "x86_64"))]
+        assert!(sp - scratch >= 128, "must reserve >= 128B");
+        assert!(compute_stack_scratch_addr(0x100, 16).is_none());
+    }
+
+    #[test]
+    fn proc_net_peer_uid_matches_tcp_and_udp_entries() {
+        let client: SocketAddr = "127.0.0.1:45000".parse().expect("client");
+        let bridge: SocketAddr = "127.0.0.1:1080".parse().expect("bridge");
+        let table = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: {} {} 01 00000000:00000000 00:00000000 00000000  1000        0 12345\n",
+            format_proc_net_addr(client),
+            format_proc_net_addr(bridge),
+        );
+        assert_eq!(
+            find_proc_net_peer_uid(&table, client, Some(bridge)),
+            Some(1000)
+        );
+        assert_eq!(find_proc_net_peer_uid(&table, client, None), Some(1000));
+        let other: SocketAddr = "127.0.0.1:9999".parse().expect("other");
+        assert_eq!(find_proc_net_peer_uid(&table, client, Some(other)), None);
     }
 }
