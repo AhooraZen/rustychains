@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "rustychains"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "base64",
  "bytes",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "rustychains-preload"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "libc",
 ]

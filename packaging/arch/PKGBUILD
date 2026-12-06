@@ -1,7 +1,7 @@
 # Maintainer: AhooraZen <AhooraZen@users.noreply.github.com>
 
 pkgname=rustychains
-pkgver=0.4.2
+pkgver=0.4.3
 pkgrel=1
 pkgdesc='Modern Rust successor to proxychains-ng with netns, ptrace+seccomp, and preload engines'
 arch=('x86_64' 'aarch64')
@@ -11,7 +11,7 @@ depends=('gcc-libs' 'glibc')
 makedepends=('cargo')
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('833ef9f2c32e1c8311718ceb439a1fb7d7176ef6ce7f538aec440ef3b16298cd')
+sha256sums=('786ba6f4da6731add87755de9c3aca218f4325957ec8bf11b6c8e0a94d8d4c77')
 
 prepare() {
   cd "$pkgname-$pkgver"

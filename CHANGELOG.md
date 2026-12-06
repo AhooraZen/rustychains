@@ -2,6 +2,14 @@
 
 All notable changes to `rustychains` are documented here.
 
+## [0.4.3] - 2026-12-06
+
+### Performance, CLI & Release Automation
+- Replaced `url = "2"` with a zero-dependency RFC 3986 proxy URI parser (`-27` transitive crates from `Cargo.lock`).
+- Removed `codegen-units = 1` from `[profile.release]` for parallel LLVM codegen alongside `lto = "thin"`, and removed unused `workspace.package` manifest warnings.
+- Running bare `rustychains` with zero arguments now prints the styled `--help` menu and exits `0`.
+- Parallelized `x86_64` and `aarch64` release jobs, cached Cargo in the Arch `makepkg` release job, and switched GitHub Releases to atomic draft-then-publish so `install.sh` never hits a 404 mid-build.
+
 ## [0.4.2] - 2026-12-06
 
 ### UI, Packaging & Usability
