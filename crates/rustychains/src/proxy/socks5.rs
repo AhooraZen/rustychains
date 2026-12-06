@@ -56,11 +56,18 @@ impl Socks5UdpRelay {
 
     /// Receives a UDP datagram from the SOCKS5 UDP relay, returning `(source_target, payload)`.
     pub async fn recv_from(&self, buf: &mut [u8]) -> Result<(TargetAddr, usize)> {
-        let (n, _) = self.udp_socket.recv_from(buf).await?;
-        let (src, data_offset) = decode_udp_datagram(&buf[..n])?;
-        let payload_len = n - data_offset;
-        buf.copy_within(data_offset..n, 0);
-        Ok((src, payload_len))
+        loop {
+            let (n, peer) = self.udp_socket.recv_from(buf).await?;
+            if peer != self.relay_addr {
+                continue;
+            }
+            let Ok((src, data_offset)) = decode_udp_datagram(&buf[..n]) else {
+                continue;
+            };
+            let payload_len = n - data_offset;
+            buf.copy_within(data_offset..n, 0);
+            return Ok((src, payload_len));
+        }
     }
 }
 
@@ -367,5 +374,137 @@ mod tests {
             assert_eq!(decoded, t);
             assert_eq!(&pkt[off..], b"hello-udp");
         }
+    }
+
+    #[tokio::test]
+    async fn socks5_connect_auth_and_error_cases() {
+        let target = TargetAddr::Domain("example.com".to_string(), 443);
+
+        // 1. No-auth happy path
+        let hop_noauth = ProxyHop::parse_uri("socks5://127.0.0.1:1080", false).expect("hop");
+        let (c1, mut s1) = tokio::io::duplex(128);
+        let mut st1: BoxedStream = Box::new(c1);
+        let t1 = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let _ = s1.read(&mut buf).await.expect("greeting");
+            s1.write_all(&[0x05, 0x00]).await.expect("method");
+            let _ = s1.read(&mut buf).await.expect("connect");
+            s1.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+                .await
+                .expect("reply");
+        });
+        handshake_connect(&mut st1, &hop_noauth, &target)
+            .await
+            .expect("no-auth connect");
+        t1.await.expect("join");
+
+        // 2. RFC 1929 username/password happy path
+        let hop_auth =
+            ProxyHop::parse_uri("socks5://user1:pass1@127.0.0.1:1080", false).expect("hop");
+        let (c2, mut s2) = tokio::io::duplex(128);
+        let mut st2: BoxedStream = Box::new(c2);
+        let t2 = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let _ = s2.read(&mut buf).await.expect("greeting");
+            s2.write_all(&[0x05, 0x02]).await.expect("method userpass");
+            let n = s2.read(&mut buf).await.expect("auth");
+            assert_eq!(&buf[..n], b"\x01\x05user1\x05pass1");
+            s2.write_all(&[0x01, 0x00]).await.expect("auth ok");
+            let _ = s2.read(&mut buf).await.expect("connect");
+            s2.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .expect("reply");
+        });
+        handshake_connect(&mut st2, &hop_auth, &target)
+            .await
+            .expect("rfc1929 connect");
+        t2.await.expect("join");
+
+        // 3. Auth failure (server rejects credentials)
+        let (c3, mut s3) = tokio::io::duplex(128);
+        let mut st3: BoxedStream = Box::new(c3);
+        let t3 = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let _ = s3.read(&mut buf).await.expect("greeting");
+            s3.write_all(&[0x05, 0x02]).await.expect("method");
+            let _ = s3.read(&mut buf).await.expect("auth");
+            s3.write_all(&[0x01, 0x01]).await.expect("auth fail");
+        });
+        let err = handshake_connect(&mut st3, &hop_auth, &target)
+            .await
+            .expect_err("expected auth failure");
+        assert!(matches!(err, RustyError::ProxyAuth { .. }));
+        t3.await.expect("join");
+
+        // 4. Error reply (0x05 connection refused)
+        let (c4, mut s4) = tokio::io::duplex(128);
+        let mut st4: BoxedStream = Box::new(c4);
+        let t4 = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let _ = s4.read(&mut buf).await.expect("greeting");
+            s4.write_all(&[0x05, 0x00]).await.expect("method");
+            let _ = s4.read(&mut buf).await.expect("connect");
+            s4.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .expect("reply");
+        });
+        let err = handshake_connect(&mut st4, &hop_noauth, &target)
+            .await
+            .expect_err("expected connection refused");
+        assert!(matches!(err, RustyError::ProxyProtocol { .. }));
+        t4.await.expect("join");
+    }
+
+    #[tokio::test]
+    async fn socks5_udp_associate_0000_fallback_and_ignores_stray_peers() {
+        let real_relay = UdpSocket::bind("127.0.0.1:0").await.expect("bind real");
+        let real_port = real_relay.local_addr().expect("addr").port();
+        let stray_peer = UdpSocket::bind("127.0.0.1:0").await.expect("bind stray");
+
+        let hop = ProxyHop::parse_uri("socks5://127.0.0.1:1080", false).expect("hop");
+        let (client, mut srv) = tokio::io::duplex(128);
+        let srv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let _ = srv.read(&mut buf).await.expect("greeting");
+            srv.write_all(&[0x05, 0x00]).await.expect("method");
+            let _ = srv.read(&mut buf).await.expect("udp associate");
+            // Return 0.0.0.0:<real_port> to exercise unspecified-IP fallback.
+            let p = real_port.to_be_bytes();
+            srv.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, p[0], p[1]])
+                .await
+                .expect("reply");
+            let _ = srv.read(&mut buf).await;
+        });
+
+        let relay =
+            handshake_udp_associate(Box::new(client), &hop, IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .await
+                .expect("udp associate");
+        assert_eq!(
+            relay.relay_addr,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), real_port)
+        );
+
+        let local_client_addr = relay.udp_socket.local_addr().expect("client udp addr");
+        // Send a stray/malformed packet from an unexpected peer; must be ignored.
+        stray_peer
+            .send_to(b"SPOOFED-JUNK", local_client_addr)
+            .await
+            .expect("send stray");
+        // Send a valid SOCKS5 UDP datagram from the real relay.
+        let src_target = TargetAddr::Ip("8.8.8.8:53".parse().expect("v4"));
+        let valid_pkt = encode_udp_datagram(&src_target, b"LEGIT").expect("encode");
+        real_relay
+            .send_to(&valid_pkt, local_client_addr)
+            .await
+            .expect("send legit");
+
+        let mut buf = [0u8; 256];
+        let (got_src, got_len) = relay.recv_from(&mut buf).await.expect("recv_from");
+        assert_eq!(got_src, src_target);
+        assert_eq!(&buf[..got_len], b"LEGIT");
+
+        drop(relay);
+        srv_task.await.expect("join");
     }
 }
