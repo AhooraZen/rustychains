@@ -12,7 +12,7 @@ makedepends=('cargo')
 backup=('etc/rustychains.toml')
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('786ba6f4da6731add87755de9c3aca218f4325957ec8bf11b6c8e0a94d8d4c77')
+sha256sums=('ea3f83f5e464e95927a1b2111b74b008470855422c0995e9efb70db9ed0be213')
 
 prepare() {
   cd "$pkgname-$pkgver"
