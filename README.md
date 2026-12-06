@@ -13,6 +13,21 @@ A Rust replacement for `proxychains-ng` that actually works on static Go/Rust bi
 
 ## Installation
 
+### Quick install (recommended)
+
+Picks the latest release, verifies `SHA256SUMS`, and installs via `pacman` (Arch `x86_64`), `apt` (Debian/Ubuntu), or standalone binary:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AhooraZen/rustychains/main/install.sh | bash
+```
+
+Pass `--binary --dir ~/.local/bin` if you want a user-local install without `sudo`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AhooraZen/rustychains/main/install.sh | bash -s -- --binary --dir ~/.local/bin
+```
+
+
 ### Debian / Ubuntu (`.deb`)
 
 `x86_64` (`amd64`):
