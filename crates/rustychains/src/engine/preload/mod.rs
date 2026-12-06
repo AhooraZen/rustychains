@@ -2,22 +2,35 @@ use crate::dns::{FakeIpTable, validate_domain_name};
 use crate::error::{Result, RustyError};
 use crate::proxy::chain::ProxyChain;
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
-use tracing::{debug, trace};
+use tokio::sync::Semaphore;
+use tracing::{debug, trace, warn};
 
 const EMBEDDED_PRELOAD_SO: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/librustychains_preload.so"));
 const COPY_BUF_SIZE: usize = 64 * 1024;
 const BRIDGE_TOKEN_LEN: usize = 16;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_CONNS: usize = 512;
+
+struct SocketCleanup(PathBuf);
+
+impl Drop for SocketCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
 
 /// Checks if the embedded `LD_PRELOAD` shared library is available and can be materialized.
 #[must_use]
@@ -62,6 +75,7 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
         .ok_or_else(|| RustyError::Preload("no writable runtime dir for IPC socket".to_string()))?;
     let ipc_path = ipc_dir.join(format!("rc-{}.sock", std::process::id()));
     let _ = fs::remove_file(&ipc_path);
+    let ipc_cleanup = SocketCleanup(ipc_path);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -69,6 +83,8 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
         .map_err(|e| RustyError::Preload(format!("failed to build Tokio runtime: {e}")))?;
 
     rt.block_on(async move {
+        let _ipc_guard = ipc_cleanup;
+        let ipc_path = &_ipc_guard.0;
         let bridge_token: [u8; BRIDGE_TOKEN_LEN] = rand::random();
 
         let v4_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -80,25 +96,38 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
             .and_then(|l| l.local_addr().ok())
             .map(|a| a.port());
 
-        let unix_listener = UnixListener::bind(&ipc_path).map_err(|e| {
+        let unix_listener = UnixListener::bind(ipc_path).map_err(|e| {
             RustyError::Preload(format!(
                 "failed to bind IPC socket {}: {e}",
                 ipc_path.display()
             ))
         })?;
         // Restrict IPC socket to owner-only (0o600).
-        let _ = fs::set_permissions(&ipc_path, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(ipc_path, fs::Permissions::from_mode(0o600))?;
+
+        let bridge_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+        let ipc_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
 
         let c1 = Arc::clone(&chain);
         let f1 = Arc::clone(&fake_ips);
+        let s1 = Arc::clone(&bridge_sem);
         let v4_task = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = v4_listener.accept().await else {
+                let stream = match v4_listener.accept().await {
+                    Ok((stream, _)) => stream,
+                    Err(e) => {
+                        warn!("preload v4 accept error: {e}");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = Arc::clone(&s1).acquire_owned().await else {
                     break;
                 };
                 let c = Arc::clone(&c1);
                 let f = Arc::clone(&f1);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     handle_bridge_conn(stream, c, f, bridge_token).await;
                 });
             }
@@ -107,14 +136,24 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
         let v6_task = v6_listener.map(|l| {
             let c2 = Arc::clone(&chain);
             let f2 = Arc::clone(&fake_ips);
+            let s2 = Arc::clone(&bridge_sem);
             tokio::spawn(async move {
                 loop {
-                    let Ok((stream, _)) = l.accept().await else {
+                    let stream = match l.accept().await {
+                        Ok((stream, _)) => stream,
+                        Err(e) => {
+                            warn!("preload v6 accept error: {e}");
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            continue;
+                        }
+                    };
+                    let Ok(permit) = Arc::clone(&s2).acquire_owned().await else {
                         break;
                     };
                     let c = Arc::clone(&c2);
                     let f = Arc::clone(&f2);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         handle_bridge_conn(stream, c, f, bridge_token).await;
                     });
                 }
@@ -123,14 +162,24 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
 
         let f3 = Arc::clone(&fake_ips);
         let c3 = Arc::clone(&chain);
+        let s3 = Arc::clone(&ipc_sem);
         let ipc_task = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = unix_listener.accept().await else {
+                let stream = match unix_listener.accept().await {
+                    Ok((stream, _)) => stream,
+                    Err(e) => {
+                        warn!("preload ipc accept error: {e}");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                };
+                let Ok(permit) = Arc::clone(&s3).acquire_owned().await else {
                     break;
                 };
                 let f = Arc::clone(&f3);
                 let c = Arc::clone(&c3);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     handle_ipc_conn(stream, f, c, bridge_token).await;
                 });
             }
@@ -152,7 +201,7 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
             .env("LD_PRELOAD", ld_preload)
             .env("RUSTYCHAINS_BRIDGE_PORT", bridge_port_v4.to_string())
             .env("RUSTYCHAINS_BRIDGE_TOKEN", encode_hex_token(&bridge_token))
-            .env("RUSTYCHAINS_IPC_PATH", &ipc_path);
+            .env("RUSTYCHAINS_IPC_PATH", ipc_path);
         if let Some(p6) = bridge_port_v6 {
             cmd.env("RUSTYCHAINS_BRIDGE_PORT_V6", p6.to_string());
         } else {
@@ -201,7 +250,6 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
             t.abort();
         }
         ipc_task.abort();
-        let _ = fs::remove_file(&ipc_path);
 
         let code = status
             .code()
@@ -209,6 +257,58 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
             .unwrap_or(1);
         Ok(code)
     })
+}
+
+async fn read_exact_with_timeout<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+    dur: Duration,
+) -> bool {
+    matches!(
+        tokio::time::timeout(dur, reader.read_exact(buf)).await,
+        Ok(Ok(_))
+    )
+}
+
+async fn read_exact_timeout<R: AsyncReadExt + Unpin>(reader: &mut R, buf: &mut [u8]) -> bool {
+    read_exact_with_timeout(reader, buf, HANDSHAKE_TIMEOUT).await
+}
+
+async fn handle_tcp_dns_loop(
+    client: &mut TcpStream,
+    chain: &Arc<ProxyChain>,
+    fake_ips: &Arc<FakeIpTable>,
+) {
+    loop {
+        let mut len_buf = [0u8; 2];
+        if !read_exact_timeout(client, &mut len_buf).await {
+            break;
+        }
+        let msg_len = usize::from(u16::from_be_bytes(len_buf));
+        if msg_len == 0 {
+            break;
+        }
+        let mut query = vec![0u8; msg_len];
+        if !read_exact_timeout(client, &mut query).await {
+            break;
+        }
+        match crate::dns::handle_dns_query(&query, chain, fake_ips).await {
+            Ok(resp) => {
+                let Ok(resp_len) = u16::try_from(resp.len()) else {
+                    break;
+                };
+                if client.write_all(&resp_len.to_be_bytes()).await.is_err()
+                    || client.write_all(&resp).await.is_err()
+                {
+                    break;
+                }
+            }
+            Err(e) => {
+                debug!("preload TCP:53 DNS query failed: {e}");
+                break;
+            }
+        }
+    }
 }
 
 async fn handle_bridge_conn(
@@ -219,21 +319,21 @@ async fn handle_bridge_conn(
 ) {
     let _ = client.set_nodelay(true);
     let mut token_buf = [0u8; BRIDGE_TOKEN_LEN];
-    if client.read_exact(&mut token_buf).await.is_err()
+    if !read_exact_timeout(&mut client, &mut token_buf).await
         || !constant_time_eq_16(&token_buf, &expected_token)
     {
         return;
     }
 
     let mut magic_atyp = [0u8; 5];
-    if client.read_exact(&mut magic_atyp).await.is_err() || &magic_atyp[0..4] != b"RC01" {
+    if !read_exact_timeout(&mut client, &mut magic_atyp).await || &magic_atyp[0..4] != b"RC01" {
         return;
     }
 
     let dst = match magic_atyp[4] {
         1 => {
             let mut b = [0u8; 6];
-            if client.read_exact(&mut b).await.is_err() {
+            if !read_exact_timeout(&mut client, &mut b).await {
                 return;
             }
             let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
@@ -242,7 +342,7 @@ async fn handle_bridge_conn(
         }
         4 => {
             let mut b = [0u8; 18];
-            if client.read_exact(&mut b).await.is_err() {
+            if !read_exact_timeout(&mut client, &mut b).await {
                 return;
             }
             let mut octets = [0u8; 16];
@@ -255,6 +355,14 @@ async fn handle_bridge_conn(
     };
 
     chain.stats().inc_tcp();
+    if dst.port() == 53 {
+        if client.write_all(&[0x00]).await.is_ok() {
+            handle_tcp_dns_loop(&mut client, &chain, &fake_ips).await;
+        }
+        chain.stats().dec_tcp_active();
+        return;
+    }
+
     let target = fake_ips.resolve_target(dst);
     trace!("preload TCP bridge -> {target}");
 
@@ -291,14 +399,14 @@ async fn handle_ipc_conn(
     expected_token: [u8; BRIDGE_TOKEN_LEN],
 ) {
     let mut token_buf = [0u8; BRIDGE_TOKEN_LEN];
-    if stream.read_exact(&mut token_buf).await.is_err()
+    if !read_exact_timeout(&mut stream, &mut token_buf).await
         || !constant_time_eq_16(&token_buf, &expected_token)
     {
         return;
     }
 
     let mut hdr = [0u8; 4];
-    if stream.read_exact(&mut hdr).await.is_err() {
+    if !read_exact_timeout(&mut stream, &mut hdr).await {
         return;
     }
     if hdr[0] != 1 {
@@ -310,7 +418,7 @@ async fn handle_ipc_conn(
         return;
     }
     let mut name_buf = vec![0u8; name_len];
-    if stream.read_exact(&mut name_buf).await.is_err() {
+    if !read_exact_timeout(&mut stream, &mut name_buf).await {
         return;
     }
     let host = String::from_utf8_lossy(&name_buf);
@@ -346,10 +454,11 @@ fn encode_hex_token(token: &[u8; BRIDGE_TOKEN_LEN]) -> String {
 }
 
 fn constant_time_eq_16(a: &[u8; BRIDGE_TOKEN_LEN], b: &[u8; BRIDGE_TOKEN_LEN]) -> bool {
-    a.iter()
+    let diff = a
+        .iter()
         .zip(b.iter())
-        .fold(0u8, |acc, (&x, &y)| acc | (x ^ y))
-        == 0
+        .fold(0u8, |acc, (&x, &y)| acc | (x ^ y));
+    std::hint::black_box(diff) == 0
 }
 
 fn materialize_preload_so() -> Result<PathBuf> {
@@ -357,17 +466,38 @@ fn materialize_preload_so() -> Result<PathBuf> {
         RustyError::Preload("no writable runtime dir for preload .so".to_string())
     })?;
 
+    // SAFETY: geteuid() is always safe.
+    let uid = unsafe { libc::geteuid() };
     let hash = fnv1a_64(EMBEDDED_PRELOAD_SO);
     let path = dir.join(format!("librustychains_preload_{hash:016x}.so"));
-    if !path.is_file() {
+    let reuse_existing = fs::symlink_metadata(&path).is_ok_and(|m| {
+        m.is_file()
+            && !m.file_type().is_symlink()
+            && m.uid() == uid
+            && (m.mode() & 0o077) == 0
+            && m.len() == EMBEDDED_PRELOAD_SO.len() as u64
+    }) && fs::read(&path).is_ok_and(|b| b == EMBEDDED_PRELOAD_SO);
+
+    if !reuse_existing {
         let tmp = dir.join(format!(
             ".librustychains_preload_{}_{:x}.tmp",
             std::process::id(),
             rand::random::<u64>()
         ));
-        fs::write(&tmp, EMBEDDED_PRELOAD_SO)?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700))?;
-        fs::rename(&tmp, &path)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&tmp)?;
+        if let Err(e) = file.write_all(EMBEDDED_PRELOAD_SO) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        drop(file);
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
     }
     Ok(path)
 }
@@ -406,10 +536,18 @@ fn choose_runtime_dir() -> Option<PathBuf> {
         if fs::create_dir_all(dir).is_err() {
             return false;
         }
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-        // Verify directory is owned by current UID to prevent multi-user /tmp hijacking.
+        // Verify directory is real (not a symlink) and owned by current UID before chmod.
+        let Ok(meta) = fs::symlink_metadata(dir) else {
+            return false;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != uid {
+            return false;
+        }
+        if fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).is_err() {
+            return false;
+        }
         fs::symlink_metadata(dir)
-            .map(|m| m.is_dir() && m.uid() == uid)
+            .map(|m| (m.mode() & 0o077) == 0)
             .unwrap_or(false)
     })
 }
@@ -535,5 +673,92 @@ mod tests {
         srv_task.await.expect("srv_ok");
         let summary = chain.stats().format_summary_json("preload");
         assert!(summary.contains(r#""dns_queries":1"#), "{summary}");
+    }
+
+    #[test]
+    fn socket_cleanup_drop_guard_removes_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("rc-test.sock");
+        fs::write(&sock_path, b"").expect("create");
+        assert!(sock_path.exists());
+        {
+            let _guard = SocketCleanup(sock_path.clone());
+        }
+        assert!(!sock_path.exists());
+    }
+
+    #[tokio::test]
+    async fn tcp_bridge_handles_port_53_dns_loop() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let expected = [0x55; BRIDGE_TOKEN_LEN];
+        let chain = test_chain();
+        let fake_ips = FakeIpTable::new(Ipv4Addr::new(198, 18, 0, 0));
+
+        let c = Arc::clone(&chain);
+        let f = Arc::clone(&fake_ips);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            handle_bridge_conn(stream, c, f, expected).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let mut req = Vec::new();
+        req.extend_from_slice(&expected);
+        req.extend_from_slice(b"RC01");
+        req.push(1); // IPv4
+        req.extend_from_slice(&[127, 0, 0, 53]);
+        req.extend_from_slice(&53u16.to_be_bytes());
+        client.write_all(&req).await.expect("write header");
+
+        let mut ack = [0u8; 1];
+        client.read_exact(&mut ack).await.expect("read ack");
+        assert_eq!(ack[0], 0x00);
+
+        // Build a minimal DNS A query for `example.com`.
+        let mut dns_query = vec![
+            0x12, 0x34, // txid
+            0x01, 0x00, // standard query, RD=1
+            0x00, 0x01, // QDCOUNT=1
+            0x00, 0x00, // ANCOUNT=0
+            0x00, 0x00, // NSCOUNT=0
+            0x00, 0x00, // ARCOUNT=0
+        ];
+        dns_query.extend_from_slice(&[7]);
+        dns_query.extend_from_slice(b"example");
+        dns_query.extend_from_slice(&[3]);
+        dns_query.extend_from_slice(b"com");
+        dns_query.push(0);
+        dns_query.extend_from_slice(&1u16.to_be_bytes()); // QTYPE A
+        dns_query.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN
+
+        let qlen = u16::try_from(dns_query.len()).expect("len");
+        client
+            .write_all(&qlen.to_be_bytes())
+            .await
+            .expect("write qlen");
+        client.write_all(&dns_query).await.expect("write dns_query");
+
+        let mut rlen_buf = [0u8; 2];
+        client.read_exact(&mut rlen_buf).await.expect("read rlen");
+        let rlen = usize::from(u16::from_be_bytes(rlen_buf));
+        assert!(rlen >= 12);
+        let mut resp = vec![0u8; rlen];
+        client.read_exact(&mut resp).await.expect("read resp");
+        assert_eq!(&resp[0..2], &[0x12, 0x34]); // matching txid
+        assert_eq!(&resp[rlen - 4..rlen - 2], &[198, 18]); // Fake-IPv4 prefix
+
+        drop(client);
+        server.await.expect("server");
+        let summary = chain.stats().format_summary_json("preload");
+        assert!(summary.contains(r#""dns_queries":1"#), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn read_exact_with_timeout_fails_on_stalled_client() {
+        let (_cli, mut srv) = UnixStream::pair().expect("pair");
+        let mut buf = [0u8; BRIDGE_TOKEN_LEN];
+        let ok = read_exact_with_timeout(&mut srv, &mut buf, Duration::from_millis(20)).await;
+        assert!(!ok);
     }
 }
