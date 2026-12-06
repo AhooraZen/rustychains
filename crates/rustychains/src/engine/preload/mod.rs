@@ -13,7 +13,6 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::process::Command;
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Semaphore;
 use tracing::{debug, trace, warn};
 
@@ -213,36 +212,12 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
             .map_err(|e| RustyError::Preload(format!("failed to spawn '{}': {e}", command[0])))?;
 
         let child_pid = child.id().map(|p| p as libc::pid_t);
-        let mut sigint = signal(SignalKind::interrupt())?;
-        let mut sigterm = signal(SignalKind::terminate())?;
-        let mut sigwinch = signal(SignalKind::window_change())?;
-
         let status = tokio::select! {
             res = child.wait() => res?,
-            _ = async {
-                loop {
-                    tokio::select! {
-                        _ = sigint.recv() => {
-                            if let Some(pid) = child_pid {
-                                // SAFETY: forwarding SIGINT to child process.
-                                unsafe { libc::kill(pid, libc::SIGINT) };
-                            }
-                        }
-                        _ = sigterm.recv() => {
-                            if let Some(pid) = child_pid {
-                                // SAFETY: forwarding SIGTERM to child process.
-                                unsafe { libc::kill(pid, libc::SIGTERM) };
-                            }
-                        }
-                        _ = sigwinch.recv() => {
-                            if let Some(pid) = child_pid {
-                                // SAFETY: forwarding SIGWINCH to child process.
-                                unsafe { libc::kill(pid, libc::SIGWINCH) };
-                            }
-                        }
-                    }
-                }
-            } => unreachable!(),
+            sig_res = crate::engine::forward_child_signals(child_pid) => {
+                sig_res?;
+                unreachable!()
+            }
         };
 
         v4_task.abort();

@@ -22,15 +22,8 @@ pub const TUN_MTU: u32 = 16_384;
 pub const TUN_FALLBACK_MTU: u32 = 1_500;
 
 /// Host Unix-socket DNS/mDNS daemons masked with `/dev/null` inside the isolated mount namespace
-/// to prevent DNS leaks on Linux (systemd-resolved, nscd, Avahi) and Android (netd dnsproxyd, mdnsd).
-pub const DNS_DAEMON_SOCKETS: &[&str] = &[
-    "/run/systemd/resolve/io.systemd.Resolve",
-    "/run/systemd/resolve/io.systemd.Resolve.Monitor",
-    "/var/run/nscd/socket",
-    "/dev/socket/dnsproxyd",
-    "/dev/socket/mdnsd",
-    "/run/avahi-daemon/socket",
-];
+/// (re-exported from the canonical list in `crate::dns`).
+pub use crate::dns::DNS_DAEMON_SOCKETS;
 
 // Portable across glibc (c_ulong), musl (c_int), and Android Bionic (c_int).
 const TUNSETIFF: libc::Ioctl = 0x4004_54ca as libc::Ioctl;

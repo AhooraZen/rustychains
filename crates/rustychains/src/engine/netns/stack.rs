@@ -392,23 +392,23 @@ pub async fn run_tun_stack(
                                 }
                                 Ok(len) => {
                                     let pkt = &read_buf[..len];
-                                    handle_inbound_packet(
-                                        pkt,
-                                        &mut iface,
+                                    let mut ctx = InboundCtx {
+                                        iface: &mut iface,
                                         start_instant,
-                                        &mut device,
-                                        &mut sockets,
-                                        &mut flows,
-                                        &mut active_tuples,
-                                        &mut udp_sessions,
-                                        &mut next_flow_id,
-                                        &proxy_tx,
-                                        &raw_tun_tx,
-                                        &dns_sem,
-                                        &upload_notify,
-                                        &chain,
-                                        &fake_ips,
-                                    );
+                                        device: &mut device,
+                                        sockets: &mut sockets,
+                                        flows: &mut flows,
+                                        active_tuples: &mut active_tuples,
+                                        udp_sessions: &mut udp_sessions,
+                                        next_flow_id: &mut next_flow_id,
+                                        proxy_tx: &proxy_tx,
+                                        raw_tun_tx: &raw_tun_tx,
+                                        dns_sem: &dns_sem,
+                                        upload_notify: &upload_notify,
+                                        chain: &chain,
+                                        fake_ips: &fake_ips,
+                                    };
+                                    handle_inbound_packet(pkt, &mut ctx);
                                 }
                                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                     guard.clear_ready();
@@ -460,24 +460,38 @@ fn flush_tx_queue(fd: std::os::fd::RawFd, device: &mut TunQueueDevice) -> bool {
     false
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_inbound_packet(
-    pkt: &[u8],
-    iface: &mut Interface,
+struct InboundCtx<'a, 's> {
+    iface: &'a mut Interface,
     start_instant: Instant,
-    device: &mut TunQueueDevice,
-    sockets: &mut SocketSet<'_>,
-    flows: &mut HashMap<SocketHandle, TcpFlowState>,
-    active_tuples: &mut HashMap<(SocketAddr, SocketAddr), SocketHandle>,
-    udp_sessions: &mut HashMap<(SocketAddr, SocketAddr), mpsc::Sender<Vec<u8>>>,
-    next_flow_id: &mut u64,
-    proxy_tx: &mpsc::Sender<ProxyToStack>,
-    raw_tun_tx: &mpsc::Sender<Vec<u8>>,
-    dns_sem: &Arc<Semaphore>,
-    upload_notify: &Arc<Notify>,
-    chain: &Arc<ProxyChain>,
-    fake_ips: &Arc<FakeIpTable>,
-) {
+    device: &'a mut TunQueueDevice,
+    sockets: &'a mut SocketSet<'s>,
+    flows: &'a mut HashMap<SocketHandle, TcpFlowState>,
+    active_tuples: &'a mut HashMap<(SocketAddr, SocketAddr), SocketHandle>,
+    udp_sessions: &'a mut HashMap<(SocketAddr, SocketAddr), mpsc::Sender<Vec<u8>>>,
+    next_flow_id: &'a mut u64,
+    proxy_tx: &'a mpsc::Sender<ProxyToStack>,
+    raw_tun_tx: &'a mpsc::Sender<Vec<u8>>,
+    dns_sem: &'a Arc<Semaphore>,
+    upload_notify: &'a Arc<Notify>,
+    chain: &'a Arc<ProxyChain>,
+    fake_ips: &'a Arc<FakeIpTable>,
+}
+
+fn handle_inbound_packet(pkt: &[u8], ctx: &mut InboundCtx<'_, '_>) {
+    let iface = &mut *ctx.iface;
+    let start_instant = ctx.start_instant;
+    let device = &mut *ctx.device;
+    let sockets = &mut *ctx.sockets;
+    let flows = &mut *ctx.flows;
+    let active_tuples = &mut *ctx.active_tuples;
+    let udp_sessions = &mut *ctx.udp_sessions;
+    let next_flow_id = &mut *ctx.next_flow_id;
+    let proxy_tx = ctx.proxy_tx;
+    let raw_tun_tx = ctx.raw_tun_tx;
+    let dns_sem = ctx.dns_sem;
+    let upload_notify = ctx.upload_notify;
+    let chain = ctx.chain;
+    let fake_ips = ctx.fake_ips;
     match parse_ip_packet(pkt) {
         ParsedPacket::Udp { src, dst, payload } => {
             if dst.port() == 53 {
@@ -624,7 +638,7 @@ fn handle_inbound_packet(
                         )
                         .await;
                     } else {
-                        run_tcp_proxy_flow(
+                        run_tcp_proxy_flow(TcpProxyFlowArgs {
                             handle,
                             flow_id,
                             dst,
@@ -634,7 +648,7 @@ fn handle_inbound_packet(
                             upload_notify,
                             chain,
                             fake_ips,
-                        )
+                        })
                         .await;
                     }
                 });
@@ -815,18 +829,30 @@ fn reap_closed_sockets(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_tcp_proxy_flow(
+struct TcpProxyFlowArgs {
     handle: SocketHandle,
     flow_id: u64,
     dst: SocketAddr,
-    mut to_proxy_rx: mpsc::Receiver<Bytes>,
+    to_proxy_rx: mpsc::Receiver<Bytes>,
     proxy_tx: mpsc::Sender<ProxyToStack>,
     backpressure: Arc<FlowBackpressure>,
     upload_notify: Arc<Notify>,
     chain: Arc<ProxyChain>,
     fake_ips: Arc<FakeIpTable>,
-) {
+}
+
+async fn run_tcp_proxy_flow(args: TcpProxyFlowArgs) {
+    let TcpProxyFlowArgs {
+        handle,
+        flow_id,
+        dst,
+        mut to_proxy_rx,
+        proxy_tx,
+        backpressure,
+        upload_notify,
+        chain,
+        fake_ips,
+    } = args;
     let target = fake_ips.resolve_target(dst);
     trace!("netns TCP flow -> {target}");
     let stream = match chain.dial_tcp(&target).await {

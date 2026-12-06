@@ -41,16 +41,8 @@ const TCP_DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SOCKET_TYPE_CACHE_ENTRIES: usize = 4096;
 const MAX_SENDMMSG_VLEN: usize = 1024;
 
-/// Local DNS/mDNS daemon Unix sockets blocked with `-ENOENT` so libc/nss-resolve falls back
-/// cleanly to UDP port 53 DNS (which ptrace intercepts and tunnels through the proxy chain).
-const BLOCKED_UNIX_DNS_SOCKETS: &[&str] = &[
-    "/run/systemd/resolve/io.systemd.Resolve",
-    "/run/systemd/resolve/io.systemd.Resolve.Monitor",
-    "/run/avahi-daemon/socket",
-    "/run/nscd/socket",
-    "/dev/socket/dnsproxyd",
-    "/dev/socket/mdnsd",
-];
+// Local DNS/mDNS daemon Unix sockets blocked with `-ENOENT` come from the canonical
+// `crate::dns::DNS_DAEMON_SOCKETS` list (matched after path normalization).
 
 #[inline]
 unsafe fn errno_ptr() -> *mut libc::c_int {
@@ -1662,7 +1654,9 @@ fn normalize_unix_path(sun_path: &str) -> String {
 
 fn is_blocked_unix_dns_socket(sun_path: &str) -> bool {
     let normalized = normalize_unix_path(sun_path);
-    BLOCKED_UNIX_DNS_SOCKETS.contains(&normalized.as_str())
+    crate::dns::DNS_DAEMON_SOCKETS
+        .iter()
+        .any(|s| normalize_unix_path(s) == normalized)
 }
 
 fn parse_unix_sun_path(bytes: &[u8]) -> Option<&str> {
@@ -1885,10 +1879,10 @@ mod tests {
 
     #[test]
     fn detects_blocked_unix_dns_sockets() {
-        for &path in BLOCKED_UNIX_DNS_SOCKETS {
+        for &path in crate::dns::DNS_DAEMON_SOCKETS {
             let nul_buf = build_unix_sockaddr(path.as_bytes(), true);
             assert_eq!(parse_unix_sun_path(&nul_buf), Some(path));
-            assert!(BLOCKED_UNIX_DNS_SOCKETS.contains(&path));
+            assert!(is_blocked_unix_dns_socket(path));
 
             let exact_buf = build_unix_sockaddr(path.as_bytes(), false);
             assert_eq!(parse_unix_sun_path(&exact_buf), Some(path));
@@ -1897,7 +1891,7 @@ mod tests {
         let normal_unix = build_unix_sockaddr(b"/tmp/app.sock", true);
         let parsed = parse_unix_sun_path(&normal_unix).expect("normal unix path");
         assert_eq!(parsed, "/tmp/app.sock");
-        assert!(!BLOCKED_UNIX_DNS_SOCKETS.contains(&parsed));
+        assert!(!is_blocked_unix_dns_socket(parsed));
 
         // Abstract namespace socket (leading NUL) must not match filesystem paths.
         let abstract_unix = build_unix_sockaddr(b"\0/run/systemd/resolve/io.systemd.Resolve", true);

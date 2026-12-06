@@ -9,7 +9,6 @@ use crate::engine::netns::stack::run_tun_stack;
 use crate::error::{Result, RustyError};
 use crate::proxy::chain::ProxyChain;
 use std::sync::Arc;
-use tokio::signal::unix::{SignalKind, signal};
 use tracing::debug;
 
 /// Runs a command inside an isolated rootless network+user+mount namespace with `smoltcp`.
@@ -30,11 +29,6 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let stack_task = tokio::spawn(run_tun_stack(tun_fd, mtu, chain, fake_ips, shutdown_rx));
 
-        // Forward SIGINT, SIGTERM, SIGWINCH cleanly to the isolated child.
-        let mut sigint = signal(SignalKind::interrupt())?;
-        let mut sigterm = signal(SignalKind::terminate())?;
-        let mut sigwinch = signal(SignalKind::window_change())?;
-
         // Wait for child exit on a blocking thread so signals can be forwarded asynchronously.
         let wait_handle = tokio::task::spawn_blocking(move || wait_for_child(child_pid));
 
@@ -42,24 +36,10 @@ pub fn run(command: &[String], chain: Arc<ProxyChain>, fake_ips: Arc<FakeIpTable
             res = wait_handle => {
                 res.map_err(|e| RustyError::Namespace(format!("waitpid task join error: {e}")))?
             }
-            _ = async {
-                loop {
-                    tokio::select! {
-                        _ = sigint.recv() => {
-                            // SAFETY: forwarding SIGINT to our child process.
-                            unsafe { libc::kill(child_pid, libc::SIGINT) };
-                        }
-                        _ = sigterm.recv() => {
-                            // SAFETY: forwarding SIGTERM to our child process.
-                            unsafe { libc::kill(child_pid, libc::SIGTERM) };
-                        }
-                        _ = sigwinch.recv() => {
-                            // SAFETY: forwarding SIGWINCH to our child process.
-                            unsafe { libc::kill(child_pid, libc::SIGWINCH) };
-                        }
-                    }
-                }
-            } => unreachable!(),
+            sig_res = crate::engine::forward_child_signals(Some(child_pid)) => {
+                sig_res?;
+                unreachable!()
+            }
         };
 
         let _ = shutdown_tx.send(());

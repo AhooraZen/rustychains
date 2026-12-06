@@ -72,22 +72,15 @@ impl DoctorReport {
         let (ptrace_ok, ptrace_msg) = probe_ptrace_available();
         let (preload_ok, preload_msg) = probe_preload_available();
 
-        let (auto_selected, auto_reason) = if netns_ok {
-            (
-                Some("netns"),
-                "netns (zero-leak kernel namespace + smoltcp)",
-            )
-        } else if is_android && uid != 0 && preload_ok {
-            (
-                Some("preload"),
-                "preload (LD_PRELOAD — optimal on non-rooted Termux/Bionic; use -e ptrace for static Go/Rust binaries)",
-            )
-        } else if ptrace_ok {
-            (Some("ptrace"), "ptrace (seccomp-BPF syscall interception)")
-        } else if preload_ok {
-            (Some("preload"), "preload (LD_PRELOAD fallback)")
-        } else {
-            (None, "NONE")
+        let (auto_selected, auto_reason) = match crate::engine::resolve_auto_engine(
+            netns_ok,
+            ptrace_ok,
+            preload_ok,
+            is_android,
+            uid != 0,
+        ) {
+            Some((engine, reason)) => (Some(engine.as_str()), reason),
+            None => (None, "NONE"),
         };
 
         Self {
@@ -267,14 +260,14 @@ impl DoctorReport {
             println!(
                 "{}",
                 p.dim(
-                    "Note (Termux/Android): non-rooted Android disables CLONE_NEWUSER and /dev/tun;                      `preload` handles Bionic DNS/TCP, and `-e ptrace` works for static Go/Rust binaries."
+                    "Note (Termux/Android): non-rooted Android disables CLONE_NEWUSER and /dev/tun; `preload` handles Bionic DNS/TCP, and `-e ptrace` works for static Go/Rust binaries."
                 )
             );
         } else if !self.is_android && !self.netns_ok {
             println!(
                 "{}",
                 p.dim(
-                    "Hint (Linux/Arch): for `netns`, verify `/dev/net/tun` exists (`modprobe tun`)                      and `sysctl kernel.unprivileged_userns_clone=1`."
+                    "Hint (Linux/Arch): for `netns`, verify `/dev/net/tun` exists (`modprobe tun`) and `sysctl kernel.unprivileged_userns_clone=1`."
                 )
             );
         }
