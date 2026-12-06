@@ -4,10 +4,9 @@ use serde::Deserialize;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use url::Url;
 
 /// Returns `true` when running inside a Termux environment on Android.
 #[must_use]
@@ -154,12 +153,16 @@ impl ProxyHop {
             ProxyProtocol::Https => "https",
             ProxyProtocol::Direct => "direct",
         };
-        format!("{proto}://{}:{}", self.host, self.port)
+        if self.host.contains(':') {
+            format!("{proto}://[{}]:{}", self.host, self.port)
+        } else {
+            format!("{proto}://{}:{}", self.host, self.port)
+        }
     }
 
-    /// Parses a modern proxy URI:
-    /// `socks5://[user:pass@]host:port`, `socks5h://...`, `socks4://...`, `socks4a://...`,
-    /// `http://...`, `https://[user:pass@]host:port[?insecure=1]`, `raw://` / `direct://`.
+    /// Parses a modern RFC 3986 proxy URI:
+    /// `socks5://[user:pass@]host[:port][/]`, `socks5h://...`, `socks4://...`, `socks4a://...`,
+    /// `http://...`, `https://[user:pass@]host[:port][/][?insecure=1]`, `raw://` / `direct://`.
     pub fn parse_uri(raw: &str, global_insecure: bool) -> Result<Self> {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("direct")
@@ -176,10 +179,13 @@ impl ProxyHop {
             });
         }
 
-        let url = Url::parse(trimmed)
-            .map_err(|e| RustyError::Config(format!("invalid proxy URI '{raw}': {e}")))?;
+        let (scheme, rest) = trimmed.split_once("://").ok_or_else(|| {
+            RustyError::Config(format!(
+                "invalid proxy URI '{raw}': missing '://' scheme separator"
+            ))
+        })?;
 
-        let protocol = match url.scheme().to_ascii_lowercase().as_str() {
+        let protocol = match scheme.to_ascii_lowercase().as_str() {
             "socks5" | "socks5h" => ProxyProtocol::Socks5,
             "socks4" => ProxyProtocol::Socks4,
             "socks4a" => ProxyProtocol::Socks4a,
@@ -193,11 +199,41 @@ impl ProxyHop {
             }
         };
 
-        let host = url
-            .host_str()
-            .ok_or_else(|| RustyError::Config(format!("missing host in proxy URI '{raw}'")))?
-            .trim_matches(|c| c == '[' || c == ']')
-            .to_string();
+        let before_frag = match rest.split_once('#') {
+            Some((a, _)) => a,
+            None => rest,
+        };
+        let (before_query, query) = match before_frag.split_once('?') {
+            Some((a, q)) => (a, Some(q)),
+            None => (before_frag, None),
+        };
+        let (authority, path) = match before_query.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (before_query, None),
+        };
+
+        if let Some(p) = path
+            && !p.is_empty()
+        {
+            return Err(RustyError::Config(format!(
+                "unexpected path '/{p}' in proxy URI '{raw}'"
+            )));
+        }
+
+        if protocol == ProxyProtocol::Direct && authority.is_empty() {
+            return Ok(Self {
+                protocol: ProxyProtocol::Direct,
+                host: String::new(),
+                port: 0,
+                auth: None,
+                insecure_tls: false,
+            });
+        }
+
+        let (auth, hostport) = match authority.rsplit_once('@') {
+            Some((userinfo, hp)) => (parse_userinfo(userinfo, raw)?, hp),
+            None => (None, authority),
+        };
 
         let default_port = match protocol {
             ProxyProtocol::Socks5 | ProxyProtocol::Socks4 | ProxyProtocol::Socks4a => 1080,
@@ -205,23 +241,21 @@ impl ProxyHop {
             ProxyProtocol::Https => 443,
             ProxyProtocol::Direct => 0,
         };
-        let port = url.port().unwrap_or(default_port);
 
-        let auth = if !url.username().is_empty() || url.password().is_some() {
-            Some(ProxyAuth {
-                username: percent_decode(url.username()),
-                password: percent_decode(url.password().unwrap_or_default()),
-            })
-        } else {
-            None
-        };
+        let (host, port) = parse_host_port(hostport, default_port, raw)?;
 
         let mut insecure_tls = global_insecure;
-        for (k, v) in url.query_pairs() {
-            if k.eq_ignore_ascii_case("insecure")
-                && (v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
-            {
-                insecure_tls = true;
+        if let Some(q) = query {
+            for pair in q.split('&') {
+                if pair.is_empty() {
+                    continue;
+                }
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                if k.eq_ignore_ascii_case("insecure")
+                    && (v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
+                {
+                    insecure_tls = true;
+                }
             }
         }
 
@@ -235,15 +269,122 @@ impl ProxyHop {
     }
 }
 
-fn percent_decode(input: &str) -> String {
+fn parse_userinfo(userinfo: &str, raw: &str) -> Result<Option<ProxyAuth>> {
+    if userinfo.is_empty() {
+        return Ok(None);
+    }
+    let (raw_user, raw_pass) = match userinfo.split_once(':') {
+        Some((u, p)) => (u, p),
+        None => (userinfo, ""),
+    };
+    let username = percent_decode_strict(raw_user, raw)?;
+    let password = percent_decode_strict(raw_pass, raw)?;
+    Ok(Some(ProxyAuth { username, password }))
+}
+
+fn parse_host_port(hostport: &str, default_port: u16, raw: &str) -> Result<(String, u16)> {
+    if hostport.is_empty() {
+        return Err(RustyError::Config(format!(
+            "missing host in proxy URI '{raw}'"
+        )));
+    }
+
+    if let Some(after_open) = hostport.strip_prefix('[') {
+        let (ipv6_str, remainder) = after_open.split_once(']').ok_or_else(|| {
+            RustyError::Config(format!("unclosed IPv6 bracket in proxy URI '{raw}'"))
+        })?;
+        if ipv6_str.is_empty()
+            || ipv6_str
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            || ipv6_str.parse::<Ipv6Addr>().is_err()
+        {
+            return Err(RustyError::Config(format!(
+                "invalid IPv6 host '[{ipv6_str}]' in proxy URI '{raw}'"
+            )));
+        }
+        let port = if remainder.is_empty() {
+            default_port
+        } else if let Some(port_str) = remainder.strip_prefix(':') {
+            parse_port(port_str, raw)?
+        } else {
+            return Err(RustyError::Config(format!(
+                "invalid characters after IPv6 host in proxy URI '{raw}'"
+            )));
+        };
+        return Ok((ipv6_str.to_string(), port));
+    }
+
+    if hostport.contains('[') || hostport.contains(']') {
+        return Err(RustyError::Config(format!(
+            "unexpected bracket in host in proxy URI '{raw}'"
+        )));
+    }
+
+    let (host, port) = match hostport.split_once(':') {
+        Some((h, port_str)) => {
+            if port_str.contains(':') {
+                return Err(RustyError::Config(format!(
+                    "IPv6 address must be enclosed in brackets in proxy URI '{raw}'"
+                )));
+            }
+            (h, parse_port(port_str, raw)?)
+        }
+        None => (hostport, default_port),
+    };
+
+    if host.is_empty() {
+        return Err(RustyError::Config(format!(
+            "missing host in proxy URI '{raw}'"
+        )));
+    }
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return Err(RustyError::Config(format!(
+            "invalid host '{host}' in proxy URI '{raw}'"
+        )));
+    }
+
+    Ok((host.to_string(), port))
+}
+
+fn parse_port(port_str: &str, raw: &str) -> Result<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(RustyError::Config(format!(
+            "invalid port '{port_str}' in proxy URI '{raw}'"
+        )));
+    }
+    let port = port_str.parse::<u16>().map_err(|_| {
+        RustyError::Config(format!(
+            "port out of range '{port_str}' in proxy URI '{raw}'"
+        ))
+    })?;
+    if port == 0 {
+        return Err(RustyError::Config(format!(
+            "port 0 is not allowed in proxy URI '{raw}'"
+        )));
+    }
+    Ok(port)
+}
+
+fn percent_decode_strict(input: &str, raw: &str) -> Result<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(RustyError::Config(format!(
+                    "malformed percent-encoding in proxy URI '{raw}'"
+                )));
+            }
+            let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) else {
+                return Err(RustyError::Config(format!(
+                    "malformed percent-encoding in proxy URI '{raw}'"
+                )));
+            };
             out.push((hi << 4) | lo);
             i += 3;
             continue;
@@ -251,7 +392,17 @@ fn percent_decode(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    let decoded = String::from_utf8(out).map_err(|_| {
+        RustyError::Config(format!(
+            "non-UTF-8 percent-encoded credentials in proxy URI '{raw}'"
+        ))
+    })?;
+    if decoded.chars().any(char::is_control) {
+        return Err(RustyError::Config(format!(
+            "control character not allowed in proxy credentials in '{raw}'"
+        )));
+    }
+    Ok(decoded)
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -754,5 +905,155 @@ mod tests {
             .expect("valid https uri");
         assert_eq!(h2.protocol, ProxyProtocol::Https);
         assert!(h2.insecure_tls);
+    }
+
+    #[test]
+    fn parse_uri_ipv4_and_scheme_defaults() {
+        let s5 = ProxyHop::parse_uri("SOCKS5://127.0.0.1", false).expect("socks5 default");
+        assert_eq!(s5.protocol, ProxyProtocol::Socks5);
+        assert_eq!(s5.host, "127.0.0.1");
+        assert_eq!(s5.port, 1080);
+
+        let s5h = ProxyHop::parse_uri("socks5h://10.0.0.1", false).expect("socks5h default");
+        assert_eq!(s5h.protocol, ProxyProtocol::Socks5);
+        assert_eq!(s5h.port, 1080);
+
+        let s4 = ProxyHop::parse_uri("socks4://10.0.0.2", false).expect("socks4 default");
+        assert_eq!(s4.protocol, ProxyProtocol::Socks4);
+        assert_eq!(s4.port, 1080);
+
+        let s4a = ProxyHop::parse_uri("socks4a://10.0.0.3", false).expect("socks4a default");
+        assert_eq!(s4a.protocol, ProxyProtocol::Socks4a);
+        assert_eq!(s4a.port, 1080);
+
+        let http = ProxyHop::parse_uri("HTTP://127.0.0.1", false).expect("http default");
+        assert_eq!(http.protocol, ProxyProtocol::Http);
+        assert_eq!(http.port, 8080);
+
+        let https = ProxyHop::parse_uri("HTTPS://proxy.example.com", false).expect("https default");
+        assert_eq!(https.protocol, ProxyProtocol::Https);
+        assert_eq!(https.host, "proxy.example.com");
+        assert_eq!(https.port, 443);
+    }
+
+    #[test]
+    fn parse_uri_ipv6_explicit_and_default_port() {
+        let h1 = ProxyHop::parse_uri("socks5://[::1]:1080", false).expect("ipv6 explicit port");
+        assert_eq!(h1.protocol, ProxyProtocol::Socks5);
+        assert_eq!(h1.host, "::1");
+        assert_eq!(h1.port, 1080);
+        assert_eq!(h1.display_addr(), "socks5://[::1]:1080");
+
+        let h2 = ProxyHop::parse_uri("https://[2001:db8::1]", false).expect("ipv6 default port");
+        assert_eq!(h2.protocol, ProxyProtocol::Https);
+        assert_eq!(h2.host, "2001:db8::1");
+        assert_eq!(h2.port, 443);
+        assert_eq!(h2.display_addr(), "https://[2001:db8::1]:443");
+    }
+
+    #[test]
+    fn parse_uri_auth_variants_and_percent_decoding() {
+        let h1 = ProxyHop::parse_uri("socks5://alice:p%40ss%3Aword@127.0.0.1:1080", false)
+            .expect("percent-encoded password");
+        assert_eq!(
+            h1.auth,
+            Some(ProxyAuth {
+                username: "alice".to_string(),
+                password: "p@ss:word".to_string(),
+            })
+        );
+
+        let h2 =
+            ProxyHop::parse_uri("http://alice@127.0.0.1:8080", false).expect("username-only auth");
+        assert_eq!(
+            h2.auth,
+            Some(ProxyAuth {
+                username: "alice".to_string(),
+                password: String::new(),
+            })
+        );
+
+        let h3 = ProxyHop::parse_uri("http://alice:@127.0.0.1:8080", false)
+            .expect("username with empty password");
+        assert_eq!(
+            h3.auth,
+            Some(ProxyAuth {
+                username: "alice".to_string(),
+                password: String::new(),
+            })
+        );
+
+        // Last `@` splits userinfo from host:port so unencoded `@` in password works.
+        let h4 = ProxyHop::parse_uri("socks5://user:p@ss@127.0.0.1:1080", false)
+            .expect("last @ in authority");
+        assert_eq!(
+            h4.auth,
+            Some(ProxyAuth {
+                username: "user".to_string(),
+                password: "p@ss".to_string(),
+            })
+        );
+        assert_eq!(h4.host, "127.0.0.1");
+        assert_eq!(h4.port, 1080);
+    }
+
+    #[test]
+    fn parse_uri_direct_raw_and_trailing_slash() {
+        for uri in [
+            "direct://",
+            "raw://",
+            "DIRECT://",
+            "raw:///",
+            "direct",
+            "raw",
+        ] {
+            let h = ProxyHop::parse_uri(uri, false).expect("valid direct/raw uri");
+            assert_eq!(h.protocol, ProxyProtocol::Direct);
+            assert_eq!(h.host, "");
+            assert_eq!(h.port, 0);
+            assert_eq!(h.auth, None);
+        }
+
+        let h_slash =
+            ProxyHop::parse_uri("socks5://127.0.0.1:1080/", false).expect("trailing slash allowed");
+        assert_eq!(h_slash.host, "127.0.0.1");
+        assert_eq!(h_slash.port, 1080);
+
+        let h_query = ProxyHop::parse_uri("https://proxy.example:8443/?insecure=true", false)
+            .expect("trailing slash with query");
+        assert_eq!(h_query.host, "proxy.example");
+        assert_eq!(h_query.port, 8443);
+        assert!(h_query.insecure_tls);
+    }
+
+    #[test]
+    fn parse_uri_rejects_invalid_inputs() {
+        // Invalid port 0, overflow, non-numeric
+        assert!(ProxyHop::parse_uri("socks5://127.0.0.1:0", false).is_err());
+        assert!(ProxyHop::parse_uri("socks5://[::1]:0", false).is_err());
+        assert!(ProxyHop::parse_uri("socks5://127.0.0.1:65536", false).is_err());
+        assert!(ProxyHop::parse_uri("socks5://127.0.0.1:abc", false).is_err());
+        assert!(ProxyHop::parse_uri("socks5://127.0.0.1:+80", false).is_err());
+
+        // Malformed percent-encoding
+        assert!(ProxyHop::parse_uri("socks5://user:p%ZZss@127.0.0.1:1080", false).is_err());
+        assert!(ProxyHop::parse_uri("socks5://user:p%2@127.0.0.1:1080", false).is_err());
+        assert!(ProxyHop::parse_uri("socks5://user%@127.0.0.1:1080", false).is_err());
+
+        // Control characters (raw and percent-encoded) in credentials and host
+        assert!(ProxyHop::parse_uri("socks5://user:a%0db@127.0.0.1:1080", false).is_err());
+        assert!(ProxyHop::parse_uri("socks5://user:a%0ab@127.0.0.1:1080", false).is_err());
+        assert!(ProxyHop::parse_uri("socks5://user:a%00b@127.0.0.1:1080", false).is_err());
+        assert!(ProxyHop::parse_uri("socks5://user:a\r\nb@127.0.0.1:1080", false).is_err());
+        assert!(ProxyHop::parse_uri("socks5://bad host:1080", false).is_err());
+        assert!(ProxyHop::parse_uri("socks5://bad\x00host:1080", false).is_err());
+
+        // Empty host, malformed IPv6, unexpected path, unknown scheme
+        assert!(ProxyHop::parse_uri("socks5://", false).is_err());
+        assert!(ProxyHop::parse_uri("socks5://:1080", false).is_err());
+        assert!(ProxyHop::parse_uri("socks5://[::1:1080", false).is_err());
+        assert!(ProxyHop::parse_uri("socks5://::1:1080", false).is_err());
+        assert!(ProxyHop::parse_uri("socks5://127.0.0.1:1080/extra", false).is_err());
+        assert!(ProxyHop::parse_uri("ftp://127.0.0.1:21", false).is_err());
     }
 }

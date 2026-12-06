@@ -1,4 +1,4 @@
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use rustychains::bypass::Cidr;
 use rustychains::cli::Cli;
 use rustychains::config::{Config, ProxyHop, discover_config_path, load_config_file, quote_json};
@@ -14,7 +14,33 @@ use std::process::ExitCode;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
+#[derive(Debug, PartialEq, Eq)]
+enum StartupAction {
+    PrintHelp,
+    ParseCli,
+}
+
+fn classify_args<I, T>(args: I) -> StartupAction
+where
+    I: IntoIterator<Item = T>,
+{
+    if args.into_iter().nth(1).is_none() {
+        StartupAction::PrintHelp
+    } else {
+        StartupAction::ParseCli
+    }
+}
+
 fn main() -> ExitCode {
+    if classify_args(std::env::args_os()) == StartupAction::PrintHelp {
+        if let Err(err) = Cli::command().print_help() {
+            eprintln!("{}", Palette::stderr().error(&err.to_string()));
+            return ExitCode::from(1);
+        }
+        println!();
+        return ExitCode::SUCCESS;
+    }
+
     let cli = Cli::parse();
 
     if cli.doctor {
@@ -397,6 +423,27 @@ fn init_logging(quiet: bool, verbose: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_args_prints_help_and_flags_without_command_errors() {
+        assert_eq!(classify_args(["rustychains"]), StartupAction::PrintHelp);
+        assert_eq!(
+            classify_args(std::iter::empty::<&str>()),
+            StartupAction::PrintHelp
+        );
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("Usage:") && help.contains("rustychains"));
+
+        let flag_only_args = ["rustychains", "-p", "socks5://127.0.0.1:1080"];
+        assert_eq!(classify_args(flag_only_args), StartupAction::ParseCli);
+
+        let cli = Cli::try_parse_from(flag_only_args).expect("parse cli");
+        let err = run(cli).expect_err("flags without target command should error");
+        assert!(
+            matches!(err, RustyError::Config(ref msg) if msg.contains("no target command specified")),
+            "unexpected error: {err:?}"
+        );
+    }
 
     #[test]
     fn config_quiet_sets_error_log_level() {
