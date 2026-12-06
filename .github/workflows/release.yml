@@ -7,13 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and publish (e.g. v0.4.0)'
-        required: false
-        default: 'v0.4.0'
+        description: 'Release tag to build and publish (e.g. v0.4.3)'
+        required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -31,14 +30,27 @@ jobs:
 
       - name: Resolve release tag and version
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            TAG="${{ inputs.tag }}"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
-          TAG="${TAG:-v0.4.0}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid release tag: '$TAG'" >&2
+            exit 1
+          fi
           VERSION="${TAG#v}"
+          CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          PKG_VER="$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD | head -n 1)"
+          SRCINFO_VER="$(sed -n 's/^[[:space:]]*pkgver[[:space:]]*=[[:space:]]*//p' packaging/arch/.SRCINFO | head -n 1)"
+          if [[ "$VERSION" != "$CARGO_VER" || "$VERSION" != "$PKG_VER" || "$VERSION" != "$SRCINFO_VER" ]]; then
+            echo "Version parity mismatch: tag=$VERSION Cargo.toml=$CARGO_VER PKGBUILD=$PKG_VER .SRCINFO=$SRCINFO_VER" >&2
+            exit 1
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
@@ -54,8 +66,9 @@ jobs:
         run: ./scripts/build-release.sh --target x86_64-unknown-linux-gnu --out-dir dist
 
       - name: Build Debian amd64.deb package
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          VERSION="${{ steps.meta.outputs.version }}"
           ./packaging/deb/build-deb.sh \
             --binary dist/rustychains-x86_64-unknown-linux-gnu \
             --arch amd64 \
@@ -63,8 +76,9 @@ jobs:
             --out-dir dist
 
       - name: Test extracted amd64.deb package
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          VERSION="${{ steps.meta.outputs.version }}"
           DEB="dist/rustychains_${VERSION}_amd64.deb"
           dpkg-deb --info "$DEB"
           dpkg-deb --contents "$DEB"
@@ -94,14 +108,27 @@ jobs:
 
       - name: Resolve release tag and version
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            TAG="${{ inputs.tag }}"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
-          TAG="${TAG:-v0.4.0}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid release tag: '$TAG'" >&2
+            exit 1
+          fi
           VERSION="${TAG#v}"
+          CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          PKG_VER="$(sed -n 's/^pkgver=//p' packaging/arch/PKGBUILD | head -n 1)"
+          SRCINFO_VER="$(sed -n 's/^[[:space:]]*pkgver[[:space:]]*=[[:space:]]*//p' packaging/arch/.SRCINFO | head -n 1)"
+          if [[ "$VERSION" != "$CARGO_VER" || "$VERSION" != "$PKG_VER" || "$VERSION" != "$SRCINFO_VER" ]]; then
+            echo "Version parity mismatch: tag=$VERSION Cargo.toml=$CARGO_VER PKGBUILD=$PKG_VER .SRCINFO=$SRCINFO_VER" >&2
+            exit 1
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
@@ -131,8 +158,9 @@ jobs:
         run: ./scripts/build-release.sh --target aarch64-unknown-linux-gnu --out-dir dist
 
       - name: Build Debian arm64.deb package
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          VERSION="${{ steps.meta.outputs.version }}"
           ./packaging/deb/build-deb.sh \
             --binary dist/rustychains-aarch64-unknown-linux-gnu \
             --arch arm64 \
@@ -140,8 +168,9 @@ jobs:
             --out-dir dist
 
       - name: Verify extracted arm64.deb package under qemu-aarch64
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          VERSION="${{ steps.meta.outputs.version }}"
           DEB="dist/rustychains_${VERSION}_arm64.deb"
           dpkg-deb --info "$DEB"
           dpkg-deb --contents "$DEB"
@@ -249,9 +278,10 @@ jobs:
             "$BUILD_DIR/PKGBUILD"
 
           chown -R builder:builder "$BUILD_DIR" /home/builder/.cargo
-          su - builder -c "cd '$BUILD_DIR' && makepkg -f --noconfirm --nocheck"
+          su - builder -c "cd '$BUILD_DIR' && makepkg -f --noconfirm"
 
           mkdir -p dist
+          shopt -s nullglob
           for pkg in "$BUILD_DIR"/rustychains-*.pkg.tar.zst; do
             case "$(basename "$pkg")" in
               *-debug-*.pkg.tar.zst) continue ;;
@@ -261,7 +291,13 @@ jobs:
 
       - name: Verify Arch Linux package
         run: |
-          PKG="$(ls dist/rustychains-*.pkg.tar.zst | head -n 1)"
+          shopt -s nullglob
+          PKGS=(dist/rustychains-*.pkg.tar.zst)
+          if [[ ${#PKGS[@]} -eq 0 ]]; then
+            echo "No Arch Linux package found in dist/" >&2
+            exit 1
+          fi
+          PKG="${PKGS[0]}"
           echo "Verifying $PKG"
           pacman -Qp "$PKG"
           tar -I zstd -tf "$PKG"
@@ -276,6 +312,8 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     needs:
       - build-linux-x86_64
       - build-linux-aarch64
@@ -286,13 +324,19 @@ jobs:
 
       - name: Resolve release tag
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            TAG="${{ inputs.tag }}"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
-          TAG="${TAG:-v0.4.3}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid release tag: '$TAG'" >&2
+            exit 1
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Download all build artifacts
@@ -311,8 +355,8 @@ jobs:
       - name: Atomically create draft, upload all assets, and publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
           NOTES_FILE="packaging/RELEASE_NOTES_${TAG}.md"
           ASSETS=(
             release-assets/rustychains-x86_64-unknown-linux-gnu

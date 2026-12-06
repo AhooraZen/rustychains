@@ -10,7 +10,10 @@ on:
       - '.cargo/**'
       - 'scripts/**'
       - 'tests/**'
+      - 'install.sh'
+      - 'packaging/**'
       - '.github/workflows/ci.yml'
+      - '.github/workflows/release.yml'
   pull_request:
     paths:
       - 'crates/**'
@@ -19,8 +22,14 @@ on:
       - '.cargo/**'
       - 'scripts/**'
       - 'tests/**'
+      - 'install.sh'
+      - 'packaging/**'
       - '.github/workflows/ci.yml'
+      - '.github/workflows/release.yml'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -123,3 +132,12 @@ jobs:
 
       - name: Clippy (aarch64-linux-android)
         run: cargo clippy --workspace --all-targets --target aarch64-linux-android -- -D warnings
+
+  lint-scripts:
+    name: ShellCheck scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run ShellCheck
+        run: shellcheck install.sh scripts/build-release.sh packaging/deb/build-deb.sh

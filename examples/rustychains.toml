@@ -1,9 +1,12 @@
 # rustychains example configuration (TOML)
-# Default locations: ./rustychains.toml, ~/.config/rustychains/config.toml, /etc/rustychains.toml
+# Search order: -f/--config, $PROXYCHAINS_CONF_FILE, ./rustychains.toml, ./proxychains.conf,
+#   $XDG_CONFIG_HOME/rustychains/config.toml, ~/.config/rustychains/config.toml,
+#   ~/.proxychains/proxychains.conf, $PREFIX/etc/{rustychains.toml,proxychains.conf},
+#   /etc/rustychains.toml, /etc/proxychains.conf
 
 engine = "auto"            # auto | netns | ptrace | preload
 mode = "dynamic"           # strict | dynamic | random | round-robin | failover
-dns_mode = "fake-ip"       # fake-ip | proxy | system
+dns_mode = "fake-ip"       # fake-ip | proxy
 # upstream_dns = "1.1.1.1:53"
 # chain_len = 2
 connect_timeout_ms = 8000

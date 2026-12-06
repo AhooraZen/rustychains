@@ -155,14 +155,14 @@ Most DNS leaks happen outside port 53. `rustychains` handles the annoying paths 
 
 ## Config files
 
-`rustychains` reads either `rustychains.toml` or a classic `proxychains.conf`. It checks `./rustychains.toml`, `./proxychains.conf`, `~/.config/rustychains/config.toml`, `~/.proxychains/proxychains.conf`, `/etc/rustychains.toml`, `/etc/proxychains.conf`, and `$PREFIX/etc/proxychains.conf` on Termux.
+`rustychains` reads either `rustychains.toml` or a classic `proxychains.conf`. It checks `-f`/`--config`, `PROXYCHAINS_CONF_FILE`, `./rustychains.toml`, `./proxychains.conf`, `$XDG_CONFIG_HOME/rustychains/config.toml`, `~/.config/rustychains/config.toml`, `~/.proxychains/proxychains.conf`, `$PREFIX/etc/rustychains.toml` and `$PREFIX/etc/proxychains.conf` (on Termux), `/etc/rustychains.toml`, and `/etc/proxychains.conf`.
 
 `rustychains.toml`:
 
 ```toml
 engine = "auto"          # auto | netns | ptrace | preload
 mode = "dynamic"         # strict | dynamic | random | round-robin | failover
-dns_mode = "fake-ip"     # fake-ip | proxy | system
+dns_mode = "fake-ip"     # fake-ip | proxy
 quiet = false
 # ca_cert = "/etc/ssl/certs/corp-ca.pem"
 
@@ -204,7 +204,9 @@ Measured on a 2-vCPU Linux `x86_64` VM transferring 25 MiB through a local SOCKS
 
 ```bash
 cargo test --workspace
-RUSTYCHAINS_BIN=dist/rustychains-x86_64-unknown-linux-gnu python3 tests/e2e_blackbox.py
+
+# E2E suite requires Python 3, curl, and unprivileged user namespaces (for netns tests)
+RUSTYCHAINS_BIN="dist/rustychains-$(rustc -vV | sed -n 's/^host: //p')" python3 tests/e2e_blackbox.py
 ```
 
 ## License
