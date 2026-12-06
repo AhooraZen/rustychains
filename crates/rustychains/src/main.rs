@@ -137,6 +137,15 @@ fn load_and_merge_config(cli: &Cli) -> Result<(Config, Option<PathBuf>)> {
     if cfg.chain_len == Some(0) {
         return Err(RustyError::Config("chain_len must be >= 1".to_string()));
     }
+    if cfg.connect_timeout.is_zero() {
+        return Err(RustyError::Config(
+            "connect_timeout must be > 0ms".to_string(),
+        ));
+    }
+    if cfg.io_timeout.is_zero() {
+        return Err(RustyError::Config("io_timeout must be > 0ms".to_string()));
+    }
+    rustychains::dns::parse_upstream_dns(&cfg.upstream_dns)?;
     if let Some(ca) = &cfg.ca_cert
         && !ca.is_file()
     {
@@ -150,17 +159,19 @@ fn load_and_merge_config(cli: &Cli) -> Result<(Config, Option<PathBuf>)> {
 }
 
 fn run_check_config(cli: &Cli) -> ExitCode {
-    match load_and_merge_config(cli) {
-        Ok((cfg, loaded_path)) => {
-            init_logging(cfg.quiet, cfg.verbose);
-            let resolved_engine = select_engine(cfg.engine).ok();
+    match load_and_merge_config(cli).and_then(|(cfg, loaded_path)| {
+        init_logging(cfg.quiet, cfg.verbose);
+        let resolved_engine = select_engine(cfg.engine)?;
+        Ok((cfg, loaded_path, resolved_engine))
+    }) {
+        Ok((cfg, loaded_path, resolved_engine)) => {
             if cli.json {
                 println!(
                     "{}",
-                    format_check_config_json(&cfg, loaded_path.as_deref(), resolved_engine)
+                    format_check_config_json(&cfg, loaded_path.as_deref(), Some(resolved_engine))
                 );
             } else {
-                print_check_config_text(&cfg, loaded_path.as_deref(), resolved_engine);
+                print_check_config_text(&cfg, loaded_path.as_deref(), Some(resolved_engine));
             }
             ExitCode::from(0)
         }
@@ -485,5 +496,55 @@ mod tests {
         assert!(json.contains("\"valid\":true"));
         assert!(json.contains("\"proxies\":[\"socks5://127.0.0.1:1080\"]"));
         assert!(!json.contains("secret"));
+    }
+
+    #[test]
+    fn load_and_merge_config_rejects_zero_timeouts_and_bad_upstream_dns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let zero_conn = dir.path().join("zero_conn.toml");
+        std::fs::write(
+            &zero_conn,
+            "connect_timeout_ms = 0\nproxies = [\"socks5://127.0.0.1:1080\"]\n",
+        )
+        .expect("write");
+        let cli = Cli::try_parse_from([
+            "rustychains",
+            "-f",
+            zero_conn.to_str().expect("utf8"),
+            "--check-config",
+        ])
+        .expect("cli");
+        assert!(load_and_merge_config(&cli).is_err());
+
+        let zero_io = dir.path().join("zero_io.toml");
+        std::fs::write(
+            &zero_io,
+            "io_timeout_ms = 0\nproxies = [\"socks5://127.0.0.1:1080\"]\n",
+        )
+        .expect("write");
+        let cli = Cli::try_parse_from([
+            "rustychains",
+            "-f",
+            zero_io.to_str().expect("utf8"),
+            "--check-config",
+        ])
+        .expect("cli");
+        assert!(load_and_merge_config(&cli).is_err());
+
+        let bad_dns = dir.path().join("bad_dns.toml");
+        std::fs::write(
+            &bad_dns,
+            "upstream_dns = \"1.1.1.1:0\"\nproxies = [\"socks5://127.0.0.1:1080\"]\n",
+        )
+        .expect("write");
+        let cli = Cli::try_parse_from([
+            "rustychains",
+            "-f",
+            bad_dns.to_str().expect("utf8"),
+            "--check-config",
+        ])
+        .expect("cli");
+        assert!(load_and_merge_config(&cli).is_err());
     }
 }

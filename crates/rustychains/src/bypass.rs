@@ -36,7 +36,13 @@ impl Cidr {
                                 u32::MAX << (32 - bits)
                             }
                         } else if let Ok(mask_ip) = Ipv4Addr::from_str(p) {
-                            u32::from(mask_ip)
+                            let mask = u32::from(mask_ip);
+                            if mask != 0 && !(!mask).wrapping_add(1).is_power_of_two() {
+                                return Err(RustyError::Config(format!(
+                                    "non-contiguous IPv4 netmask in {spec}"
+                                )));
+                            }
+                            mask
                         } else {
                             return Err(RustyError::Config(format!(
                                 "invalid IPv4 netmask in {spec}"
@@ -117,7 +123,11 @@ impl BypassRules {
     }
 
     pub fn add_domain_glob(&mut self, pattern: impl Into<String>) {
-        let normalized = pattern.into().trim().to_ascii_lowercase();
+        let normalized = pattern
+            .into()
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         if !normalized.is_empty() {
             self.domains.push(normalized);
         }
@@ -126,8 +136,10 @@ impl BypassRules {
     #[inline]
     #[must_use]
     pub fn matches_ip(&self, ip: IpAddr) -> bool {
-        let ip = unmap_ipv4(ip);
-        self.cidrs.iter().any(|c| c.contains(ip))
+        let unmapped = unmap_ipv4(ip);
+        self.cidrs
+            .iter()
+            .any(|c| c.contains(ip) || c.contains(unmapped))
     }
 
     #[inline]
@@ -225,5 +237,24 @@ mod tests {
         assert!(rules.matches_domain("api-1.internal.corp"));
         assert!(!rules.matches_domain("api-12.internal.corp"));
         assert!(!rules.matches_domain("example.com"));
+    }
+
+    #[test]
+    fn cidr_rejects_non_contiguous_netmask_and_matches_mapped_v4() {
+        assert!(Cidr::parse("10.0.0.0/255.0.255.0").is_err());
+        assert!(Cidr::parse("10.0.0.0/0.0.0.0").is_ok());
+
+        let mut rules = BypassRules::default();
+        rules.add_cidr(Cidr::parse("192.168.1.0/24").expect("valid cidr"));
+        let mapped = IpAddr::V6(Ipv4Addr::new(192, 168, 1, 10).to_ipv6_mapped());
+        assert!(rules.matches_ip(mapped));
+    }
+
+    #[test]
+    fn domain_glob_trims_trailing_dots() {
+        let mut rules = BypassRules::default();
+        rules.add_domain_glob("*.example.com.");
+        assert!(rules.matches_domain("sub.example.com"));
+        assert!(rules.matches_domain("sub.example.com."));
     }
 }
