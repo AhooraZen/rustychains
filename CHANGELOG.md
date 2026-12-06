@@ -2,6 +2,14 @@
 
 All notable changes to `rustychains` are documented here.
 
+## [0.4.31] - 2026-12-06
+
+### Security, Reliability & New Features
+- **Security hardening**: Redacted proxy credentials in URI parse errors and `--check-config --json`; blocked `x32` ABI syscalls in `x86_64` seccomp-BPF; failed closed on `ptrace` redirect/write errors; unified and enforced Unix DNS daemon socket blocking across `netns`, `ptrace` (`connect`/`sendto`/`sendmsg`/`sendmmsg`), and `preload` loopback TCP:53; added `ptrace` loopback peer-UID verification, `SOCKS4` NUL-byte rejection, `SOCKS5` UDP peer validation, CWD config ownership/permission checks, `install.sh` fail-closed SHA-256 verification, and least-privilege release CI.
+- **Engine & proxy reliability**: Fixed multi-hop circuit breakers, `dial_dynamic` exit-hop recovery, and `round-robin`/`random` retry dedup; cached custom `--ca-cert` `rustls::ClientConfig`; moved `ptrace` `sockaddr` rewrites to per-thread stack scratch space and preserved `PTRACE_SYSCALL` across intervening signals; fixed `netns` TUN EOF spin, backpressure, TCP teardown, IPv4 fragment rejection, and nested-container `resolv.conf` mounts; hardened `rustychains-preload` FFI (`MSG_NOSIGNAL`, `AI_CANONNAME`, `EAI_SERVICE`, poisoned-mutex recovery, `// SAFETY:`).
+- **New features**: Added `--check-config --probe [--json]` live hop reachability checks, `--block-udp` fail-closed guard in `preload`, `dns_mode = "proxy"` + `bypass_domains` support in `preload` IPC, and CLI/TOML config parity (`no_local_bypass`, `fake_ip_subnet`, `--dead-threshold`, `--dead-cooldown`).
+- **Build & tests**: Pruned unused Cargo features (dropping duplicate `syn v2`), set workspace `rust-version = "1.85"`, and expanded test coverage to 95 Rust tests + 19 offline-safe E2E scenarios.
+
 ## [0.4.3] - 2026-12-06
 
 ### Performance, CLI & Release Automation
