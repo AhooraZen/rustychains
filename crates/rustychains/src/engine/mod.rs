@@ -326,8 +326,9 @@ fn note_section_contains_go_buildid(buf: &[u8], is_le: bool) -> bool {
         if name_end > buf.len() {
             break;
         }
-        // Standard Go build ID note: name == "Go\0" (namesz == 3) and type == 4 (NT_GO_BUILDID).
-        if ntype == 4 && &buf[name_start..name_end] == b"Go\0" {
+        // Standard Go build ID note: type == 4 (NT_GO_BUILDID) and owner name "Go"
+        // (Go's linker emits `namesz == 4` with `"Go\0\0"`, while some tools emit `"Go\0"`).
+        if ntype == 4 && matches!(&buf[name_start..name_end], b"Go" | b"Go\0" | b"Go\0\0") {
             return true;
         }
         let name_aligned = (namesz + 3) & !3;
@@ -377,10 +378,10 @@ mod tests {
         }
         let note_bytes: Vec<u8> = if with_go_note {
             let mut n = Vec::new();
-            n.extend_from_slice(&3u32.to_le_bytes()); // namesz = 3 ("Go\0")
+            n.extend_from_slice(&4u32.to_le_bytes()); // namesz = 4 ("Go\0\0", as emitted by cmd/link)
             n.extend_from_slice(&4u32.to_le_bytes()); // descsz = 4
             n.extend_from_slice(&4u32.to_le_bytes()); // NT_GO_BUILDID = 4
-            n.extend_from_slice(b"Go\0\0"); // padded to 4B
+            n.extend_from_slice(b"Go\0\0");
             n.extend_from_slice(b"test");
             n
         } else {

@@ -2,6 +2,11 @@
 
 All notable changes to `rustychains` are documented here.
 
+## [0.4.33] - 2026-12-06
+
+### Fixed
+- **ELF-aware `--engine auto` Go detection**: Match Go's 4-byte `PT_NOTE` owner `"Go\0\0"` (`namesz=4`, emitted by `cmd/link`) in addition to `"Go\0"` so pure-Go PIE binaries on Termux/Android automatically select `ptrace`.
+
 ## [0.4.32] - 2026-12-06
 
 ### Fixed
