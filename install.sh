@@ -69,15 +69,19 @@ fetch() {
   curl -fsSL -A "$ua" "$url" -o "$out"
 }
 
+has_tty() {
+  (exec </dev/tty) 2>/dev/null
+}
+
 run_root() {
   if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
-    if [[ ! -t 0 && -r /dev/tty ]]; then
+    if [[ ! -t 0 ]] && has_tty; then
       "$@" < /dev/tty
     else
       "$@"
     fi
   elif command -v sudo >/dev/null 2>&1; then
-    if [[ ! -t 0 && -r /dev/tty ]]; then
+    if [[ ! -t 0 ]] && has_tty; then
       sudo "$@" < /dev/tty
     else
       sudo "$@"
@@ -176,7 +180,7 @@ fi
 case "$METHOD" in
   arch)
     msg "Running pacman -U..."
-    if [[ "$ASSUME_YES" -eq 1 || ( ! -t 0 && ! -r /dev/tty ) ]]; then
+    if [[ "$ASSUME_YES" -eq 1 ]] || { [[ ! -t 0 ]] && ! has_tty; }; then
       run_root pacman -U --noconfirm "${TMP_DIR}/${ASSET}"
     else
       run_root pacman -U "${TMP_DIR}/${ASSET}"
@@ -185,7 +189,7 @@ case "$METHOD" in
     ;;
   deb)
     msg "Installing Debian package..."
-    if [[ "$ASSUME_YES" -eq 1 || ( ! -t 0 && ! -r /dev/tty ) ]]; then
+    if [[ "$ASSUME_YES" -eq 1 ]] || { [[ ! -t 0 ]] && ! has_tty; }; then
       run_root apt-get install -y "${TMP_DIR}/${ASSET}"
     else
       run_root apt-get install "${TMP_DIR}/${ASSET}"
