@@ -86,11 +86,10 @@ sha256sum -c --ignore-missing SHA256SUMS
 
 ### Termux on Android (`aarch64`)
 
+The installer downloads the prebuilt `aarch64-linux-android` binary and puts it straight into `$PREFIX/bin/rustychains` (no compiler or root needed):
+
 ```bash
-pkg install rust clang git
-git clone https://github.com/AhooraZen/rustychains.git
-cd rustychains
-./scripts/build-release.sh --target aarch64-linux-android --out-dir "$PREFIX/bin"
+curl -fsSL https://raw.githubusercontent.com/AhooraZen/rustychains/main/install.sh | bash
 ```
 
 ### From source

@@ -110,6 +110,47 @@ jobs:
             dist/*.deb
           if-no-files-found: error
 
+  build-android:
+    name: Build Termux/Android aarch64 binary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-android
+
+      - name: Configure Android NDK toolchain
+        run: |
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [[ -z "$NDK_ROOT" || ! -d "$NDK_ROOT" ]]; then
+            echo "Android NDK not found in runner environment" >&2
+            exit 1
+          fi
+          TOOLCHAIN_BIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "CC_aarch64_linux_android=$TOOLCHAIN_BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$TOOLCHAIN_BIN/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TOOLCHAIN_BIN/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+
+      - name: Build aarch64-linux-android release binary
+        run: ./scripts/build-release.sh --target aarch64-linux-android --out-dir dist
+
+      - name: Verify Android ELF binary
+        run: |
+          file dist/rustychains-aarch64-linux-android
+          readelf -l dist/rustychains-aarch64-linux-android | grep -E 'interpreter|INTERP' || true
+
+      - name: Upload Android release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-artifacts
+          path: dist/rustychains-aarch64-linux-android
+          if-no-files-found: error
+
   build-arch-pkg:
     name: Build Arch Linux .pkg.tar.zst
     runs-on: ubuntu-latest
@@ -132,7 +173,6 @@ jobs:
 
           cp packaging/arch/PKGBUILD "$BUILD_DIR/PKGBUILD"
 
-          # Package checked-out source tree into the tarball expected by PKGBUILD
           tar \
             --exclude='.git' \
             --exclude='target' \
@@ -140,7 +180,6 @@ jobs:
             --transform="s,^\.,rustychains-${PKGVER}," \
             -czf "$BUILD_DIR/rustychains-${PKGVER}.tar.gz" .
 
-          # Ensure local tarball builds cleanly even before tag tarball is live
           sed -i \
             -e 's|^source=.*|source=("$pkgname-$pkgver.tar.gz")|' \
             -e "s|^sha256sums=.*|sha256sums=('SKIP')|" \
@@ -171,6 +210,7 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - build-linux
+      - build-android
       - build-arch-pkg
     steps:
       - name: Resolve release tag
@@ -197,6 +237,7 @@ jobs:
           sha256sum \
             rustychains-x86_64-unknown-linux-gnu \
             rustychains-aarch64-unknown-linux-gnu \
+            rustychains-aarch64-linux-android \
             *.deb \
             *.pkg.tar.zst > SHA256SUMS
           cat SHA256SUMS
@@ -208,12 +249,13 @@ jobs:
           TAG="${{ steps.meta.outputs.tag }}"
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --title "RustyChains ${TAG}" \
+              --title "rustychains ${TAG}" \
               --generate-notes
           fi
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" \
             release-assets/rustychains-x86_64-unknown-linux-gnu \
             release-assets/rustychains-aarch64-unknown-linux-gnu \
+            release-assets/rustychains-aarch64-linux-android \
             release-assets/*.deb \
             release-assets/*.pkg.tar.zst \
             release-assets/SHA256SUMS \

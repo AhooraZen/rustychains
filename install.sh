@@ -30,8 +30,9 @@ usage() {
 Usage: install.sh [options]
 
 Installs the latest release of rustychains from GitHub.
-Uses pacman (.pkg.tar.zst) on Arch x86_64, apt/dpkg (.deb) on Debian/Ubuntu,
-or installs the standalone binary elsewhere.
+Uses pacman (.pkg.tar.zst) on Arch x86_64, apt (.deb) on Debian/Ubuntu,
+the prebuilt Android binary into $PREFIX/bin on Termux, or the standalone
+binary elsewhere.
 
 Options:
   -v, --version <tag>   Install a specific release tag (example: v0.4.0)
@@ -70,32 +71,43 @@ fetch() {
 
 run_root() {
   if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
-    "$@"
+    if [[ ! -t 0 && -r /dev/tty ]]; then
+      "$@" < /dev/tty
+    else
+      "$@"
+    fi
   elif command -v sudo >/dev/null 2>&1; then
-    sudo "$@"
+    if [[ ! -t 0 && -r /dev/tty ]]; then
+      sudo "$@" < /dev/tty
+    else
+      sudo "$@"
+    fi
   else
     die "need root privileges (install sudo or pass --dir ~/.local/bin)"
   fi
 }
 
-# Detect Termux early
+IS_TERMUX=0
 if [[ -n "${TERMUX_VERSION:-}" || "${PREFIX:-}" == *"com.termux"* ]]; then
-  msg "Termux detected"
-  msg2 "Prebuilt glibc binaries will not run on Android Bionic."
-  msg2 "Build natively in Termux instead:"
-  printf '\n  pkg install rust clang git\n  git clone https://github.com/%s.git\n  cd rustychains\n  ./scripts/build-release.sh --target aarch64-linux-android --out-dir "$PREFIX/bin"\n\n' "$REPO"
-  exit 0
+  IS_TERMUX=1
 fi
 
 OS="$(uname -s)"
-[[ "$OS" == "Linux" ]] || die "rustychains targets Linux (detected: $OS)"
+[[ "$OS" == "Linux" ]] || die "rustychains targets Linux/Android (detected: $OS)"
 
 ARCH="$(uname -m)"
-case "$ARCH" in
-  x86_64|amd64)  ARCH="x86_64";  DEB_ARCH="amd64"; TARGET="x86_64-unknown-linux-gnu" ;;
-  aarch64|arm64) ARCH="aarch64"; DEB_ARCH="arm64"; TARGET="aarch64-unknown-linux-gnu" ;;
-  *)             die "unsupported architecture: $ARCH (supported: x86_64, aarch64)" ;;
-esac
+if [[ "$IS_TERMUX" -eq 1 ]]; then
+  case "$ARCH" in
+    aarch64|arm64) ARCH="aarch64"; TARGET="aarch64-linux-android" ;;
+    *)             die "unsupported Termux architecture: $ARCH (prebuilt binary is aarch64)" ;;
+  esac
+else
+  case "$ARCH" in
+    x86_64|amd64)  ARCH="x86_64";  DEB_ARCH="amd64"; TARGET="x86_64-unknown-linux-gnu" ;;
+    aarch64|arm64) ARCH="aarch64"; DEB_ARCH="arm64"; TARGET="aarch64-unknown-linux-gnu" ;;
+    *)             die "unsupported architecture: $ARCH (supported: x86_64, aarch64)" ;;
+  esac
+fi
 
 # Resolve latest release tag if not specified
 if [[ -z "$VERSION" ]]; then
@@ -111,7 +123,9 @@ BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
 # Pick install method
 METHOD="binary"
-if [[ "$FORCE_BINARY" -eq 0 ]]; then
+if [[ "$IS_TERMUX" -eq 1 ]]; then
+  METHOD="termux"
+elif [[ "$FORCE_BINARY" -eq 0 ]]; then
   if command -v pacman >/dev/null 2>&1 && [[ "$ARCH" == "x86_64" ]]; then
     METHOD="arch"
   elif command -v dpkg >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
@@ -122,15 +136,26 @@ fi
 case "$METHOD" in
   arch)   ASSET="rustychains-${VER_NUM}-1-${ARCH}.pkg.tar.zst" ;;
   deb)    ASSET="rustychains_${VER_NUM}_${DEB_ARCH}.deb" ;;
+  termux) ASSET="rustychains-aarch64-linux-android" ;;
   binary) ASSET="rustychains-${TARGET}" ;;
 esac
 
-TMP_DIR="$(mktemp -d)"
+# Create temp dir (use $PREFIX/tmp on Termux where /tmp may not exist)
+if [[ "$IS_TERMUX" -eq 1 && -n "${PREFIX:-}" ]]; then
+  mkdir -p "${PREFIX}/tmp"
+  TMP_DIR="$(mktemp -d "${PREFIX}/tmp/rustychains.XXXXXX")"
+else
+  TMP_DIR="$(mktemp -d)"
+fi
 trap 'rm -rf "$TMP_DIR"' EXIT
+
+# Make temp dir world-traversable so apt's _apt sandbox user never hits Permission Denied
+chmod 0755 "$TMP_DIR"
 
 msg "Installing rustychains ${VERSION} (${ARCH}, method: ${METHOD})"
 msg2 "Downloading ${ASSET}..."
 fetch "${BASE_URL}/${ASSET}" "${TMP_DIR}/${ASSET}" || die "download failed: ${BASE_URL}/${ASSET}"
+chmod 0644 "${TMP_DIR}/${ASSET}"
 
 # Verify SHA-256 checksum
 if command -v sha256sum >/dev/null 2>&1; then
@@ -151,7 +176,7 @@ fi
 case "$METHOD" in
   arch)
     msg "Running pacman -U..."
-    if [[ "$ASSUME_YES" -eq 1 ]]; then
+    if [[ "$ASSUME_YES" -eq 1 || ( ! -t 0 && ! -r /dev/tty ) ]]; then
       run_root pacman -U --noconfirm "${TMP_DIR}/${ASSET}"
     else
       run_root pacman -U "${TMP_DIR}/${ASSET}"
@@ -160,12 +185,19 @@ case "$METHOD" in
     ;;
   deb)
     msg "Installing Debian package..."
-    if [[ "$ASSUME_YES" -eq 1 ]]; then
+    if [[ "$ASSUME_YES" -eq 1 || ( ! -t 0 && ! -r /dev/tty ) ]]; then
       run_root apt-get install -y "${TMP_DIR}/${ASSET}"
     else
       run_root apt-get install "${TMP_DIR}/${ASSET}"
     fi
     INSTALLED_BIN="$(command -v rustychains || echo /usr/bin/rustychains)"
+    ;;
+  termux)
+    DEST_DIR="${INSTALL_DIR:-${PREFIX}/bin}"
+    INSTALLED_BIN="${DEST_DIR}/rustychains"
+    msg "Installing Termux binary to ${INSTALLED_BIN}..."
+    mkdir -p "$DEST_DIR"
+    install -m 0755 "${TMP_DIR}/${ASSET}" "$INSTALLED_BIN"
     ;;
   binary)
     DEST_DIR="${INSTALL_DIR:-/usr/local/bin}"
@@ -184,6 +216,11 @@ esac
 
 msg "Finished installing rustychains ${VERSION}"
 if [[ -x "$INSTALLED_BIN" ]]; then
-  msg2 "Installed: $("$INSTALLED_BIN" --version 2>/dev/null || echo "$INSTALLED_BIN")"
+  VER_OUT="$("$INSTALLED_BIN" --version 2>/dev/null || true)"
+  if [[ -n "$VER_OUT" ]]; then
+    msg2 "Installed: ${VER_OUT}"
+  else
+    msg2 "Installed: ${INSTALLED_BIN}"
+  fi
 fi
 msg2 "Run 'rustychains --doctor' to check which engines your kernel supports."
