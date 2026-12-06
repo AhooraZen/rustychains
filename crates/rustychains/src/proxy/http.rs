@@ -8,8 +8,9 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
@@ -20,6 +21,8 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 static TLS_CONFIG_VERIFIED: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 static TLS_CONFIG_INSECURE: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+static TLS_CONFIG_CUSTOM_CA: OnceLock<parking_lot::Mutex<HashMap<PathBuf, Arc<ClientConfig>>>> =
+    OnceLock::new();
 
 /// Stream wrapper that replays any trailing tunneled bytes read alongside the HTTP response header.
 struct PrefixedStream {
@@ -205,7 +208,19 @@ fn get_tls_config(insecure: bool, ca_cert: Option<&Path>) -> Result<Arc<ClientCo
     }
 
     if let Some(path) = ca_cert {
-        return build_tls_config(false, Some(path));
+        let cache = TLS_CONFIG_CUSTOM_CA.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+        {
+            let guard = cache.lock();
+            if let Some(cfg) = guard.get(path) {
+                return Ok(Arc::clone(cfg));
+            }
+        }
+        let cfg = build_tls_config(false, Some(path))?;
+        let mut guard = cache.lock();
+        let entry = guard
+            .entry(path.to_path_buf())
+            .or_insert_with(|| Arc::clone(&cfg));
+        return Ok(Arc::clone(entry));
     }
 
     if let Some(cfg) = TLS_CONFIG_VERIFIED.get() {
@@ -354,5 +369,20 @@ mod tests {
             .err()
             .expect("expected invalid target");
         assert!(matches!(err, RustyError::InvalidTarget(_)));
+    }
+
+    #[test]
+    fn custom_ca_tls_config_is_cached_by_path() {
+        use std::io::Write as _;
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .expect("generate self-signed cert");
+        let mut ca_file = tempfile::NamedTempFile::new().expect("temp");
+        ca_file
+            .write_all(cert.cert.pem().as_bytes())
+            .expect("write pem");
+
+        let cfg1 = get_tls_config(false, Some(ca_file.path())).expect("first load");
+        let cfg2 = get_tls_config(false, Some(ca_file.path())).expect("cached load");
+        assert!(Arc::ptr_eq(&cfg1, &cfg2));
     }
 }

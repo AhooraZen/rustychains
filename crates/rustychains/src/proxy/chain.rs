@@ -5,6 +5,7 @@ use crate::proxy::{BoxedStream, TargetAddr, http, socks4, socks5};
 use crate::stats::Stats;
 use parking_lot::Mutex;
 use rand::seq::SliceRandom;
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -335,7 +336,9 @@ impl ProxyChain {
             }
         }
 
-        if let (Some(stream), Some(&last_idx)) = (active_stream, established_prefix.last()) {
+        while let (Some(stream), Some(last_idx)) =
+            (active_stream.take(), established_prefix.last().copied())
+        {
             let last_hop = &self.config.proxies[last_idx];
             match self.tunnel_hop(stream, last_hop, target).await {
                 Ok(final_stream) => {
@@ -345,6 +348,23 @@ impl ProxyChain {
                 Err(e) => {
                     if should_penalize_hop(&e) {
                         self.mark_failure(last_idx);
+                    }
+                    if established_prefix.len() > 1 {
+                        warn!(
+                            "dynamic_chain: exit hop {} failed ({e}), retrying with shortened prefix",
+                            last_hop.display_addr()
+                        );
+                        established_prefix.pop();
+                        match self.dial_prefix(&established_prefix).await {
+                            Ok(rebuilt) => {
+                                active_stream = Some(rebuilt);
+                                continue;
+                            }
+                            Err(rebuild_err) => {
+                                self.stats.inc_proxy_error();
+                                return Err(rebuild_err);
+                            }
+                        }
                     }
                     self.stats.inc_proxy_error();
                     return Err(e);
@@ -374,32 +394,92 @@ impl ProxyChain {
     }
 
     async fn dial_random(&self, target: &TargetAddr) -> Result<BoxedStream> {
-        let mut pool = self.healthy_indices();
-        if pool.is_empty() {
-            pool = (0..self.config.proxies.len()).collect();
+        let total = self.config.proxies.len();
+        if total == 0 {
+            self.stats.inc_proxy_error();
+            return Err(RustyError::ChainExhausted(
+                "random chain has no proxies".to_string(),
+            ));
         }
-        let want_len = self.config.chain_len.unwrap_or(1).max(1).min(pool.len());
-
-        let max_attempts = pool.len().max(2);
+        let want_len = self.config.chain_len.unwrap_or(1).max(1).min(total);
+        let mut attempted: HashSet<Vec<usize>> = HashSet::new();
         let mut last_err = None;
-        for _ in 0..max_attempts {
-            let mut current_pool = self.healthy_indices();
-            if current_pool.is_empty() {
-                current_pool = (0..self.config.proxies.len()).collect();
+
+        // Phase 1: try healthy hop sequences without repeats.
+        let max_healthy_attempts = total.max(2);
+        for _ in 0..max_healthy_attempts {
+            let mut healthy = self.healthy_indices();
+            if healthy.is_empty() {
+                break;
             }
-            let len = want_len.min(current_pool.len());
-            {
+            let len = want_len.min(healthy.len());
+            let chosen = {
                 let mut rng = rand::rng();
-                current_pool.shuffle(&mut rng);
-            }
-            let chosen = &current_pool[..len];
-            match self.dial_sequence(chosen, target).await {
-                Ok(s) => return Ok(s),
-                Err(e) => {
-                    last_err = Some(e);
+                if len == 1 {
+                    healthy.shuffle(&mut rng);
+                    healthy
+                        .into_iter()
+                        .map(|idx| vec![idx])
+                        .find(|seq| !attempted.contains(seq))
+                } else {
+                    let mut candidate = None;
+                    for _ in 0..8 {
+                        healthy.shuffle(&mut rng);
+                        let seq = healthy[..len].to_vec();
+                        if !attempted.contains(&seq) {
+                            candidate = Some(seq);
+                            break;
+                        }
+                    }
+                    candidate
                 }
+            };
+            let Some(seq) = chosen else {
+                break;
+            };
+            attempted.insert(seq.clone());
+            match self.dial_sequence(&seq, target).await {
+                Ok(s) => return Ok(s),
+                Err(e) => last_err = Some(e),
             }
         }
+
+        // Phase 2: fall back to cooled-down hops once all healthy candidates are exhausted.
+        let mut all_pool: Vec<usize> = (0..total).collect();
+        let max_fallback_attempts = total.max(2);
+        for _ in 0..max_fallback_attempts {
+            let chosen = {
+                let mut rng = rand::rng();
+                if want_len == 1 {
+                    all_pool.shuffle(&mut rng);
+                    all_pool
+                        .iter()
+                        .copied()
+                        .map(|idx| vec![idx])
+                        .find(|seq| !attempted.contains(seq))
+                } else {
+                    let mut candidate = None;
+                    for _ in 0..8 {
+                        all_pool.shuffle(&mut rng);
+                        let seq = all_pool[..want_len].to_vec();
+                        if !attempted.contains(&seq) {
+                            candidate = Some(seq);
+                            break;
+                        }
+                    }
+                    candidate
+                }
+            };
+            let Some(seq) = chosen else {
+                break;
+            };
+            attempted.insert(seq.clone());
+            match self.dial_sequence(&seq, target).await {
+                Ok(s) => return Ok(s),
+                Err(e) => last_err = Some(e),
+            }
+        }
+
         self.stats.inc_proxy_error();
         Err(last_err.unwrap_or_else(|| {
             RustyError::ChainExhausted("random chain exhausted all attempts".to_string())
@@ -408,23 +488,34 @@ impl ProxyChain {
 
     async fn dial_round_robin(&self, target: &TargetAddr) -> Result<BoxedStream> {
         let total = self.config.proxies.len();
+        if total == 0 {
+            self.stats.inc_proxy_error();
+            return Err(RustyError::ChainExhausted(
+                "round-robin chain has no proxies".to_string(),
+            ));
+        }
         let want_len = self.config.chain_len.unwrap_or(1).max(1).min(total);
         let start = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % total;
-
+        let mut attempted: HashSet<Vec<usize>> = HashSet::new();
         let mut last_err = None;
+
+        // Phase 1: try healthy hop sequences without repeats.
         for offset in 0..total {
             let healthy = self.healthy_indices();
+            if healthy.is_empty() {
+                break;
+            }
             let mut seq = Vec::with_capacity(want_len);
             for k in 0..total {
                 let idx = (start + offset + k) % total;
-                if healthy.is_empty() || healthy.contains(&idx) {
+                if healthy.contains(&idx) {
                     seq.push(idx);
                     if seq.len() == want_len {
                         break;
                     }
                 }
             }
-            if seq.is_empty() {
+            if seq.is_empty() || !attempted.insert(seq.clone()) {
                 continue;
             }
             match self.dial_sequence(&seq, target).await {
@@ -432,6 +523,21 @@ impl ProxyChain {
                 Err(e) => last_err = Some(e),
             }
         }
+
+        // Phase 2: fall back to cooled-down hops once all healthy candidates are exhausted.
+        for offset in 0..total {
+            let seq: Vec<usize> = (0..want_len)
+                .map(|k| (start + offset + k) % total)
+                .collect();
+            if !attempted.insert(seq.clone()) {
+                continue;
+            }
+            match self.dial_sequence(&seq, target).await {
+                Ok(s) => return Ok(s),
+                Err(e) => last_err = Some(e),
+            }
+        }
+
         self.stats.inc_proxy_error();
         Err(last_err.unwrap_or_else(|| {
             RustyError::ChainExhausted("round-robin chain exhausted all proxies".to_string())
@@ -501,7 +607,6 @@ impl ProxyChain {
             match self.tunnel_hop(stream, cur_hop, &next_target).await {
                 Ok(s) => {
                     self.mark_success(cur_idx);
-                    self.mark_success(next_idx);
                     stream = s;
                 }
                 Err(e) => {
@@ -1051,5 +1156,136 @@ mod tests {
         let mut got = [0u8; 5];
         stream.read_exact(&mut got).await.expect("read payload");
         assert_eq!(&got, b"HELLO");
+    }
+
+    #[tokio::test]
+    async fn strict_multihop_circuit_breaker_trips_at_dead_threshold_3() {
+        let good_addr = spawn_http_connect_proxy().await;
+        let bad_auth_addr = spawn_http_407_proxy().await;
+
+        let hop0 = ProxyHop::parse_uri(&format!("http://{good_addr}"), false).expect("hop0");
+        let hop1 = ProxyHop::parse_uri(&format!("http://{bad_auth_addr}"), false).expect("hop1");
+
+        let mut cfg = test_config(ChainMode::Strict, vec![hop0, hop1]);
+        cfg.dead_threshold = 3;
+        let chain = ProxyChain::new(cfg, Stats::new());
+
+        let target = TargetAddr::Ip("127.0.0.1:9".parse().expect("target"));
+        for attempt in 1..=3 {
+            let err = chain
+                .dial_tcp(&target)
+                .await
+                .err()
+                .expect("expected hop1 auth failure");
+            assert!(matches!(err, RustyError::ProxyAuth { .. }));
+            let health = chain.health.lock();
+            assert_eq!(health[0].consecutive_failures, 0);
+            assert_eq!(health[1].consecutive_failures, attempt);
+            if attempt < 3 {
+                assert!(health[1].dead_until.is_none());
+            } else {
+                assert!(health[1].dead_until.is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_chain_recovers_when_exit_hop_fails() {
+        let echo = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
+        let echo_addr = echo.local_addr().expect("echo addr");
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = echo.accept().await {
+                let mut buf = [0u8; 4];
+                if s.read_exact(&mut buf).await.is_ok() {
+                    let _ = s.write_all(&buf).await;
+                }
+            }
+        });
+
+        let good_addr = spawn_http_connect_proxy().await;
+        let bad_auth_addr = spawn_http_407_proxy().await;
+
+        let hop0 = ProxyHop::parse_uri(&format!("http://{good_addr}"), false).expect("hop0");
+        let hop1 = ProxyHop::parse_uri(&format!("http://{bad_auth_addr}"), false).expect("hop1");
+
+        let cfg = test_config(ChainMode::Dynamic, vec![hop0, hop1]);
+        let chain = ProxyChain::new(cfg, Stats::new());
+
+        let mut stream = chain
+            .dial_tcp(&TargetAddr::Ip(echo_addr))
+            .await
+            .expect("dynamic chain should pop failing exit hop1 and retry via hop0");
+        stream.write_all(b"EXIT").await.expect("write");
+        let mut resp = [0u8; 4];
+        stream.read_exact(&mut resp).await.expect("read");
+        assert_eq!(&resp, b"EXIT");
+
+        let health = chain.health.lock();
+        assert_eq!(health[0].consecutive_failures, 0);
+        assert_eq!(health[1].consecutive_failures, 1);
+    }
+
+    #[tokio::test]
+    async fn round_robin_and_random_dedup_and_cooldown_fallback() {
+        let echo = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
+        let echo_addr = echo.local_addr().expect("echo addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4];
+                    if s.read_exact(&mut buf).await.is_ok() {
+                        let _ = s.write_all(&buf).await;
+                    }
+                });
+            }
+        });
+
+        // Counting failing proxy so we can assert it is attempted at most once per dial call.
+        let fail_hits = Arc::new(AtomicUsize::new(0));
+        let fail_hits_srv = Arc::clone(&fail_hits);
+        let fail_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fail");
+        let fail_addr = fail_listener.local_addr().expect("fail addr");
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = fail_listener.accept().await {
+                fail_hits_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        let good_addr = spawn_http_connect_proxy().await;
+
+        for mode in [ChainMode::RoundRobin, ChainMode::Random] {
+            fail_hits.store(0, Ordering::SeqCst);
+            let hop0 = ProxyHop::parse_uri(&format!("http://{fail_addr}"), false).expect("hop0");
+            let hop1 = ProxyHop::parse_uri(&format!("http://{good_addr}"), false).expect("hop1");
+
+            let mut cfg = test_config(mode, vec![hop0, hop1]);
+            cfg.dead_threshold = 1;
+            let chain = ProxyChain::new(cfg, Stats::new());
+            // Put hop1 in cooldown so only hop0 is initially healthy; hop0 fails -> must fall back to hop1.
+            chain.mark_failure(1);
+
+            let mut stream = chain
+                .dial_tcp(&TargetAddr::Ip(echo_addr))
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("mode {mode:?} should fall back to cooled-down hop1: {e}")
+                });
+            stream.write_all(b"FALL").await.expect("write");
+            let mut resp = [0u8; 4];
+            stream.read_exact(&mut resp).await.expect("read");
+            assert_eq!(&resp, b"FALL");
+            assert_eq!(
+                fail_hits.load(Ordering::SeqCst),
+                1,
+                "mode {mode:?} must not retry duplicate hop0 sequence"
+            );
+        }
     }
 }
