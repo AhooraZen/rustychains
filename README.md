@@ -9,23 +9,93 @@ A Rust replacement for `proxychains-ng` that actually works on static Go/Rust bi
 
 `proxychains-ng` relies on `LD_PRELOAD`. That breaks the moment you run a statically linked Go binary, a Rust tool making raw syscalls, or anything that talks to `systemd-resolved` over `/run/systemd/resolve/io.systemd.Resolve`. It also drops UDP, needs `--` in awkward places, and leaks reverse lookups through `getnameinfo`.
 
-`rustychains` solves this by shipping three interception engines inside one stripped binary (including an embedded `cdylib` for `LD_PRELOAD`) and picking the strongest one your kernel allows.
+`rustychains` ships three interception engines inside one stripped binary (including an embedded `cdylib` for `LD_PRELOAD`) and picks the strongest one your kernel allows.
 
-## How the three engines work
+## Installation
 
-| Engine | How it intercepts | Static binaries | UDP (`SOCKS5 ASSOCIATE`) | Tradeoffs |
-| :--- | :--- | :---: | :---: | :--- |
-| `netns` | Rootless `CLONE_NEWUSER` + `CLONE_NEWNET`, `smoltcp`, `rtnetlink` | Yes | Yes | Needs unprivileged user namespaces and `/dev/net/tun` |
-| `ptrace` | `seccomp-BPF` fast path + `ptrace` rewrite (`connect`, `sendto`, `sendmsg`, `sendmmsg`) | Yes | Yes | Slightly higher p95 connect latency (~1.2 ms vs 0.66 ms) |
-| `preload` | Embedded `LD_PRELOAD` `.so` + 128-bit token-authenticated local bridge | No | TCP + DNS only | Fastest throughput; works on non-root Termux/Android |
+### Debian / Ubuntu (`.deb`)
 
-By default (`--engine auto`), `rustychains` probes the machine and picks `netns`, then `ptrace`, then `preload`. On non-root Termux it jumps straight to `preload` while keeping `libtermux-exec.so` intact in `LD_PRELOAD`. Run `rustychains --doctor` (or `--doctor --json`) to see what your box supports.
+`x86_64` (`amd64`):
+
+```bash
+curl -fsSLO https://github.com/AhooraZen/rustychains/releases/download/v0.4.0/rustychains_0.4.0_amd64.deb
+sudo apt install ./rustychains_0.4.0_amd64.deb
+```
+
+`aarch64` (`arm64`):
+
+```bash
+curl -fsSLO https://github.com/AhooraZen/rustychains/releases/download/v0.4.0/rustychains_0.4.0_arm64.deb
+sudo apt install ./rustychains_0.4.0_arm64.deb
+```
+
+### Arch Linux / CachyOS / Manjaro (`.pkg.tar.zst`)
+
+`x86_64`:
+
+```bash
+curl -fsSLO https://github.com/AhooraZen/rustychains/releases/download/v0.4.0/rustychains-0.4.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./rustychains-0.4.0-1-x86_64.pkg.tar.zst
+```
+
+If you prefer building locally with `makepkg` (works on both `x86_64` and native Arch Linux ARM):
+
+```bash
+git clone https://github.com/AhooraZen/rustychains.git
+cd rustychains/packaging/arch
+makepkg -si
+```
+
+### Other Linux distros (prebuilt binary)
+
+`x86_64`:
+
+```bash
+curl -fsSL https://github.com/AhooraZen/rustychains/releases/download/v0.4.0/rustychains-x86_64-unknown-linux-gnu -o rustychains
+sudo install -m 755 rustychains /usr/local/bin/rustychains
+```
+
+`aarch64`:
+
+```bash
+curl -fsSL https://github.com/AhooraZen/rustychains/releases/download/v0.4.0/rustychains-aarch64-unknown-linux-gnu -o rustychains
+sudo install -m 755 rustychains /usr/local/bin/rustychains
+```
+
+Verify checksums anytime with [`SHA256SUMS`](https://github.com/AhooraZen/rustychains/releases/download/v0.4.0/SHA256SUMS):
+
+```bash
+curl -fsSLO https://github.com/AhooraZen/rustychains/releases/download/v0.4.0/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
+### Termux on Android (`aarch64`)
+
+```bash
+pkg install rust clang git
+git clone https://github.com/AhooraZen/rustychains.git
+cd rustychains
+./scripts/build-release.sh --target aarch64-linux-android --out-dir "$PREFIX/bin"
+```
+
+### From source
+
+```bash
+git clone https://github.com/AhooraZen/rustychains.git
+cd rustychains
+./scripts/build-release.sh --out-dir dist
+```
+
+This compiles `librustychains_preload.so` first and embeds it into the main binary with an ELF architecture check. To cross-compile `aarch64` from `x86_64`, add the target (`rustup target add aarch64-unknown-linux-gnu`) and pass `--target aarch64-unknown-linux-gnu`.
 
 ## Usage
 
 You don't need `--` before target flags. Everything after the command name goes straight to the child process.
 
 ```bash
+# Check which engines your kernel supports
+rustychains --doctor
+
 # Uses your config file (rustychains.toml or proxychains.conf)
 rustychains curl -sS https://ifconfig.me
 
@@ -49,6 +119,16 @@ rustychains -f rustychains.toml --check-config
 
 Private LAN ranges (loopback, RFC 1918, link-local, IPv6 ULA) are bypassed by default so local dev servers still work, while DNS on port 53 is still forced through the proxy. Pass `--no-local-bypass` if you want everything routed through the chain, or add rules with `--bypass 100.64.0.0/10` and `--bypass-domain '*.internal'`.
 
+## How the three engines work
+
+| Engine | How it intercepts | Static binaries | UDP (`SOCKS5 ASSOCIATE`) | Tradeoffs |
+| :--- | :--- | :---: | :---: | :--- |
+| `netns` | Rootless `CLONE_NEWUSER` + `CLONE_NEWNET`, `smoltcp`, `rtnetlink` | Yes | Yes | Needs unprivileged user namespaces and `/dev/net/tun` |
+| `ptrace` | `seccomp-BPF` fast path + `ptrace` rewrite (`connect`, `sendto`, `sendmsg`, `sendmmsg`) | Yes | Yes | Slightly higher p95 connect latency (~1.2 ms vs 0.66 ms) |
+| `preload` | Embedded `LD_PRELOAD` `.so` + 128-bit token-authenticated local bridge | No | TCP + DNS only | Fastest throughput; works on non-root Termux/Android |
+
+By default (`--engine auto`), `rustychains` probes the machine and picks `netns`, then `ptrace`, then `preload`. On non-root Termux it jumps straight to `preload` while keeping `libtermux-exec.so` intact in `LD_PRELOAD`.
+
 ## DNS leaks and security details
 
 Most DNS leaks happen outside port 53. `rustychains` handles the annoying paths directly:
@@ -61,7 +141,7 @@ Most DNS leaks happen outside port 53. `rustychains` handles the annoying paths 
 
 ## Config files
 
-`rustychains` reads either `rustychains.toml` or a classic `proxychains.conf`. It checks `./rustychains.toml`, `./proxychains.conf`, `~/.config/rustychains/config.toml`, `~/.proxychains/proxychains.conf`, `/etc/proxychains.conf`, and `$PREFIX/etc/proxychains.conf` on Termux.
+`rustychains` reads either `rustychains.toml` or a classic `proxychains.conf`. It checks `./rustychains.toml`, `./proxychains.conf`, `~/.config/rustychains/config.toml`, `~/.proxychains/proxychains.conf`, `/etc/rustychains.toml`, `/etc/proxychains.conf`, and `$PREFIX/etc/proxychains.conf` on Termux.
 
 `rustychains.toml`:
 
@@ -105,41 +185,6 @@ Measured on a 2-vCPU Linux `x86_64` VM transferring 25 MiB through a local SOCKS
 | `direct` | 1,087.9 MiB/s | 0.116 ms / 0.172 ms | - |
 | `preload` | 528.3 MiB/s | 0.500 ms / 0.661 ms | 100/100 TCP in 0.084s |
 | `ptrace` | 471.8 MiB/s | 0.482 ms / 1.205 ms | 120/120 TCP+UDP in 0.107s (13.8 MiB RSS, 0 orphans) |
-
-## Building and installing
-
-Prebuilt `x86_64` and `aarch64` binaries are attached to [GitHub Releases](https://github.com/AhooraZen/rustychains/releases).
-
-To build a single self-contained binary from source (compiles `librustychains_preload.so` first and embeds it with an ELF architecture check):
-
-```bash
-git clone https://github.com/AhooraZen/rustychains.git
-cd rustychains
-./scripts/build-release.sh --out-dir dist
-```
-
-Cross-compiling `aarch64` from `x86_64`:
-
-```bash
-rustup target add aarch64-unknown-linux-gnu
-./scripts/build-release.sh --target aarch64-unknown-linux-gnu --out-dir dist
-```
-
-Arch Linux (`x86_64` or native Arch Linux ARM):
-
-```bash
-cd packaging/arch
-makepkg -si
-```
-
-Termux on Android (`aarch64`):
-
-```bash
-pkg install rust clang
-git clone https://github.com/AhooraZen/rustychains.git
-cd rustychains
-./scripts/build-release.sh --target aarch64-linux-android --out-dir "$PREFIX/bin"
-```
 
 ## Testing
 
