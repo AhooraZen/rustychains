@@ -2,6 +2,13 @@
 
 All notable changes to `rustychains` are documented here.
 
+## [0.4.2] - 2026-12-06
+
+### UI, Packaging & Usability
+- Added Arch `pacman` / `makepkg`-inspired ANSI styling (`::`, `==>`, `->`, colored `[OK]` / `[UNAVAILABLE]` badges, `★ auto` indicator, styled `--help`) across `--doctor`, `--check-config`, `--stats`, and error output, with automatic TTY and `NO_COLOR` detection.
+- Moved packaged example config from `/etc/rustychains.toml` to `/usr/share/doc/rustychains/examples/rustychains.toml` in both `.deb` and Arch `.pkg.tar.zst` packages so existing `/etc/proxychains.conf` configs are never shadowed.
+- Lowered default log level (without `-v`) from `warn` to `error` so interactive TUI apps are never disrupted by `WARN` lines.
+
 ## [0.4.1] - 2026-12-06
 
 ### Packaging & Compatibility
