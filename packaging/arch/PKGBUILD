@@ -11,7 +11,7 @@ depends=('gcc-libs' 'glibc')
 makedepends=('cargo')
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('c2607f7b0e16fa43a5b9464bc2c0519305d0e388c6e9be21292328b5e5475b1c')
+sha256sums=('833ef9f2c32e1c8311718ceb439a1fb7d7176ef6ce7f538aec440ef3b16298cd')
 
 prepare() {
   cd "$pkgname-$pkgver"
